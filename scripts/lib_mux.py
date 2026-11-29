@@ -3448,6 +3448,15 @@ def _herdr_ok(data) -> bool:
             and data.get("result") is not None)
 
 
+def _herdr_pane_run_ok(data) -> bool:
+    """`pane run` の成功か。実測 (herdr 0.9.5): 成功は rc 0・stdout 空 = `_herdr_run` は `{}` を返し、`result` は無い。
+
+    なので `_herdr_ok` (result 必須) は使えない。成功 = dict で `error` が無い (`{}` は成功)。
+    エラー応答 JSON と None (起動失敗・exit 非 0 で JSON 無し・exit 2) は失敗。
+    """
+    return isinstance(data, dict) and data.get("error") is None
+
+
 #: `_leftover_tab_pane` の答え: 印はあるが tab list が読めず、残りがあるかどうか観測できなかった。
 _LEFTOVER_UNOBSERVED = object()
 
@@ -3953,7 +3962,7 @@ class HerdrBackend(_Backend):
             )
             if not self._pre_launch_ok(name):
                 return False
-            if _herdr_run("pane_run", [existing_pane_id, cmd], timeout=10) is None:
+            if not _herdr_pane_run_ok(_herdr_run("pane_run", [existing_pane_id, cmd], timeout=10)):
                 self._warn(f"spawn {name!r}: pane run failed on reused pane")
                 return False
             if not _wait_until_launched(
@@ -3967,9 +3976,13 @@ class HerdrBackend(_Backend):
         # 中身は素のシェル 1 枚・pane の label は空 = 上の label 照合に掛からない) を husk として再利用する。
         # 新しい kill / tab close の経路は足さない (拾うだけ)。
         leftover = self._leftover_tab_pane(ws_id, name, panes)
-        leftover_unobserved = leftover is _LEFTOVER_UNOBSERVED
-        if leftover_unobserved:
-            leftover = None
+        if leftover is _LEFTOVER_UNOBSERVED:
+            # 印はあるが tab list が読めない = 残り (生きた前回の tab) が無いとは言えない。新しい tab を作ると
+            # 同名の 2 つ目ができうるので断る。印は残す (次に tab list が読めた spawn が残りを判定する。
+            # 印は 1 時間で失効するので永久には止めない)。
+            self._warn(f"spawn {name!r}: tab-create mark exists but tab list is unreadable; nothing was launched")
+            self.last_spawn_refusal = SPAWN_UNREADABLE
+            return False
         if leftover is not None:
             left_tab_id, left_pane_id = leftover
             occupant = self._pane_process_state(left_pane_id)
@@ -3985,7 +3998,7 @@ class HerdrBackend(_Backend):
                 return False
             left_renamed = _herdr_ok(_herdr_run(
                 "pane_rename", [left_pane_id, _pane_name(name)], timeout=5))
-            if _herdr_run("pane_run", [left_pane_id, cmd], timeout=10) is None:
+            if not _herdr_pane_run_ok(_herdr_run("pane_run", [left_pane_id, cmd], timeout=10)):
                 self._warn(f"spawn {name!r}: pane run failed on leftover tab")
                 return False
             if not _wait_until_launched(
@@ -4000,8 +4013,7 @@ class HerdrBackend(_Backend):
 
         # tab create.  残りが無いのに印だけある = 古い印。新しい create の印で置き換える。
         if not self._pre_launch_ok(name):
-            if not leftover_unobserved:
-                _tabcreate_mark_clear(name)   # 残りは無かった = 古い印。tab も作っていない
+            _tabcreate_mark_clear(name)   # 残りは無かった (tab list が読めた) = 古い印。tab も作っていない
             return False
         if not _tabcreate_mark_write(name):
             self._warn(f"spawn {name!r}: could not write the tab-create mark; nothing was launched")
@@ -4045,8 +4057,7 @@ class HerdrBackend(_Backend):
             _tabcreate_mark_clear(name)
 
         # pane run.
-        run_data = _herdr_run("pane_run", [pane_id, cmd], timeout=10)
-        if run_data is None:
+        if not _herdr_pane_run_ok(_herdr_run("pane_run", [pane_id, cmd], timeout=10)):
             self._warn(f"spawn {name!r}: pane run failed")
             return False
 
@@ -4114,8 +4125,7 @@ class HerdrBackend(_Backend):
         # t007 F3: clear any leftover input before typing (see docstring).
         _herdr_run("pane_send_keys", [pane_id, "ctrl+u"], timeout=5)
 
-        run_data = _herdr_run("pane_run", [pane_id, text], timeout=10)
-        if run_data is None:
+        if not _herdr_pane_run_ok(_herdr_run("pane_run", [pane_id, text], timeout=10)):
             self._warn(f"send {name!r}: pane run failed")
             return False
 

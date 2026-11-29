@@ -15,6 +15,12 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import lib_mux  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _tmp_repo(monkeypatch, tmp_path):
+    """tab create の印・lock は registry/mux の下に書かれる。本物の checkout に書かない。"""
+    monkeypatch.setattr(lib_mux, "_own_repo_root", lambda: tmp_path)
+
+
 def _backend(monkeypatch, pane_list_result, tab_create_result=None):
     calls = []
     if tab_create_result is None:

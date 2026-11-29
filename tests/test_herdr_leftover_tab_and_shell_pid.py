@@ -338,3 +338,88 @@ def test_pre_launch_failure_keeps_the_mark_when_tab_list_is_unreadable(monkeypat
     assert b.spawn(NAME, "true") is False
     assert fake.n("tab_create") == 0
     assert lib_mux._tabcreate_mark_path(NAME).exists()
+
+
+# --- t001 (#457 P3): 印があって tab list が読めない回は断る / pane run の成功は _herdr_ok ---
+
+@pytest.mark.parametrize("tab_list_resp", [None, {"error": {"code": "internal"}}, {"result": {"tabs": "x"}}])
+def test_mark_with_unreadable_tab_list_refuses_without_creating_a_tab(monkeypatch, tab_list_resp):
+    fake = _Fake({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "p1"}}})
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "tab_list":
+            fake.calls.append((verb, list(args or [])))
+            return tab_list_resp
+        return orig(verb, args, timeout)
+
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert lib_mux._tabcreate_mark_write(NAME)
+    assert b.spawn(NAME, "true") is False
+    assert b.last_spawn_refusal == lib_mux.SPAWN_UNREADABLE
+    assert fake.n("tab_create") == 0 and fake.n("pane_run") == 0
+    assert lib_mux._tabcreate_mark_path(NAME).exists()      # 印は残す
+    # 次に tab list が読めた spawn は通常どおり進む (印が永久に止めない)
+    monkeypatch.setattr(lib_mux, "_herdr_run", orig)
+    assert b.spawn(NAME, "true") is True
+
+
+def test_no_mark_still_goes_to_tab_create_when_tab_list_is_unreadable(monkeypatch):
+    fake = _Fake({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "p1"}}})
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "tab_list":
+            return None
+        return orig(verb, args, timeout)
+
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert b.spawn(NAME, "true") is True
+    assert fake.n("tab_create") == 1
+
+
+PANE_RUN_ERROR = {"error": {"code": "pane_not_found"}}
+
+
+def _run_returns(fake, resp):
+    def run(verb, args=None, timeout=None):
+        if verb == "pane_run":
+            fake.calls.append((verb, list(args or [])))
+            return resp
+        return fake.run(verb, args, timeout)
+    return run
+
+
+def test_spawn_new_tab_pane_run_error_json_is_a_failure(monkeypatch):
+    fake = _Fake({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "p1"}}})
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", _run_returns(fake, PANE_RUN_ERROR))
+    assert b.spawn(NAME, "true") is False
+
+
+def test_spawn_husk_pane_run_error_json_is_a_failure(monkeypatch):
+    fake = _Fake(None)
+    fake.panes = [{"tab_id": "t1", "pane_id": "p1", "label": LABEL}]
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", _run_returns(fake, PANE_RUN_ERROR))
+    assert b.spawn(NAME, "true") is False
+
+
+def test_spawn_leftover_pane_run_error_json_is_a_failure(monkeypatch):
+    fake = _Fake({"result": {"tab": "oops"}})
+    b = _backend(monkeypatch, fake)
+    assert b.spawn(NAME, "true") is False                  # 残りができる
+    monkeypatch.setattr(lib_mux, "_herdr_run", _run_returns(fake, PANE_RUN_ERROR))
+    assert b.spawn(NAME, "true") is False
+    assert lib_mux._tabcreate_mark_path(NAME).exists()
+
+
+def test_send_pane_run_error_json_is_a_failure(monkeypatch):
+    fake = _Fake(None)
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", _run_returns(fake, PANE_RUN_ERROR))
+    monkeypatch.setattr(b, "_resolve_ids", lambda name: {"tab_id": "t1", "pane_id": "p1"})
+    monkeypatch.setattr(b, "_capture_by_pane_id", lambda pid: "❯ ")
+    assert b.send(NAME, "hello") is False

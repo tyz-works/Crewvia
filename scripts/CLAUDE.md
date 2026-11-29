@@ -312,7 +312,7 @@ lib ごとの**破ってはいけない契約**の要約。理由・経緯・全
 - 記録を書く `write_pane_record()` と消す `drop_pane_record(expect=<判定した記録>)` は
   `registry/mux/.records.lock` の同じ区間で直列化する。問い合わせは名前でなく**記録の id**を、
   記録の server の世代と同じ接続の上で流す（検証と破壊が別の接続なら別の server でありうる）。
-- herdr の `spawn` は同名を直列にする（`registry/mux/.herdr-spawn-<名前>.lock`・取れなければ `SPAWN_UNREADABLE`）。応答が読めなかった tab create の残りを拾うのは、crewvia が tab create を始めた印（`registry/mux/<名前>.tabcreate`・mtime・1 時間で失効）があるときだけ。印が消えるのは pane rename が成功したとき (`_herdr_ok` = error 無し + result あり。新しい create の後・残りの再利用の後。None・エラー応答なら残し、次の spawn が残りとして占有を見て断る)・tab create が明確に失敗したとき (JSON エラー)・tab list が読めて残りが無いまま pre-launch が失敗したとき (読めなければ残す)・失効。
+- herdr の `spawn` は同名を直列にする（`registry/mux/.herdr-spawn-<名前>.lock`・取れなければ `SPAWN_UNREADABLE`）。応答が読めなかった tab create の残りを拾うのは、crewvia が tab create を始めた印（`registry/mux/<名前>.tabcreate`・mtime・1 時間で失効）があるときだけ。印が消えるのは pane rename が成功したとき (`_herdr_ok` = error 無し + result あり。新しい create の後・残りの再利用の後。None・エラー応答なら残し、次の spawn が残りとして占有を見て断る)・tab create が明確に失敗したとき (JSON エラー)・tab list が読めて残りが無いまま pre-launch が失敗したとき (読めなければ残す)・失効。印があるのに tab list が読めない回は新しい tab を作らず `SPAWN_UNREADABLE` で断り印を残す。`pane run` の成功も `_herdr_ok` で見る (エラー応答 JSON は失敗)。
 - デーモンの再起動は `lib_daemon_watch.py restart`。`lib_mux.py kill` / `spawn` を素で叩かない。
 - `keys <name> <key>...` は名前付きキー（`up` / `down` / `left` / `right` / `enter` / `escape` / `tab`）だけ。
   `send` はテキストなので選択ダイアログのカーソルは動かない。使う前に `capture` で位置を見る。

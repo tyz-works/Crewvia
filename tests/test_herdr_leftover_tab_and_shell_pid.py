@@ -38,6 +38,8 @@ class _Fake:
             for p in self.panes:
                 if p["pane_id"] == args[0]:
                     p["label"] = args[1]
+        if verb == "pane_run":
+            return {}      # 実物 (herdr 0.9.5): 成功は rc0・stdout 空 → _herdr_run は {} を返す (result 無し)
         return {"result": {"type": "ok"}}
 
     def n(self, verb):
@@ -423,3 +425,27 @@ def test_send_pane_run_error_json_is_a_failure(monkeypatch):
     monkeypatch.setattr(b, "_resolve_ids", lambda name: {"tab_id": "t1", "pane_id": "p1"})
     monkeypatch.setattr(b, "_capture_by_pane_id", lambda pid: "❯ ")
     assert b.send(NAME, "hello") is False
+
+
+def test_pane_run_ok_judge():
+    assert lib_mux._herdr_pane_run_ok({}) is True
+    assert lib_mux._herdr_pane_run_ok({"result": {"type": "ok"}}) is True
+    assert lib_mux._herdr_pane_run_ok(PANE_RUN_ERROR) is False
+    assert lib_mux._herdr_pane_run_ok(None) is False
+    assert lib_mux._herdr_pane_run_ok("x") is False
+
+
+def test_send_pane_run_empty_dict_is_success(monkeypatch):
+    fake = _Fake(None)
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(b, "_resolve_ids", lambda name: {"tab_id": "t1", "pane_id": "p1"})
+    monkeypatch.setattr(b, "_capture_by_pane_id", lambda pid: "❯ ")
+    assert b.send(NAME, "hello") is True
+
+
+@pytest.mark.parametrize("resp", [None])
+def test_spawn_new_tab_pane_run_none_is_a_failure(monkeypatch, resp):
+    fake = _Fake({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "p1"}}})
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", _run_returns(fake, resp))
+    assert b.spawn(NAME, "true") is False

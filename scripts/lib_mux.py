@@ -3448,6 +3448,15 @@ def _herdr_ok(data) -> bool:
             and data.get("result") is not None)
 
 
+def _herdr_pane_run_ok(data) -> bool:
+    """`pane run` の成功か。実測 (herdr 0.9.5): 成功は rc 0・stdout 空 = `_herdr_run` は `{}` を返し、`result` は無い。
+
+    なので `_herdr_ok` (result 必須) は使えない。成功 = dict で `error` が無い (`{}` は成功)。
+    エラー応答 JSON と None (起動失敗・exit 非 0 で JSON 無し・exit 2) は失敗。
+    """
+    return isinstance(data, dict) and data.get("error") is None
+
+
 #: `_leftover_tab_pane` の答え: 印はあるが tab list が読めず、残りがあるかどうか観測できなかった。
 _LEFTOVER_UNOBSERVED = object()
 
@@ -3953,7 +3962,7 @@ class HerdrBackend(_Backend):
             )
             if not self._pre_launch_ok(name):
                 return False
-            if not _herdr_ok(_herdr_run("pane_run", [existing_pane_id, cmd], timeout=10)):
+            if not _herdr_pane_run_ok(_herdr_run("pane_run", [existing_pane_id, cmd], timeout=10)):
                 self._warn(f"spawn {name!r}: pane run failed on reused pane")
                 return False
             if not _wait_until_launched(
@@ -3989,7 +3998,7 @@ class HerdrBackend(_Backend):
                 return False
             left_renamed = _herdr_ok(_herdr_run(
                 "pane_rename", [left_pane_id, _pane_name(name)], timeout=5))
-            if not _herdr_ok(_herdr_run("pane_run", [left_pane_id, cmd], timeout=10)):
+            if not _herdr_pane_run_ok(_herdr_run("pane_run", [left_pane_id, cmd], timeout=10)):
                 self._warn(f"spawn {name!r}: pane run failed on leftover tab")
                 return False
             if not _wait_until_launched(
@@ -4048,7 +4057,7 @@ class HerdrBackend(_Backend):
             _tabcreate_mark_clear(name)
 
         # pane run.
-        if not _herdr_ok(_herdr_run("pane_run", [pane_id, cmd], timeout=10)):
+        if not _herdr_pane_run_ok(_herdr_run("pane_run", [pane_id, cmd], timeout=10)):
             self._warn(f"spawn {name!r}: pane run failed")
             return False
 
@@ -4116,7 +4125,7 @@ class HerdrBackend(_Backend):
         # t007 F3: clear any leftover input before typing (see docstring).
         _herdr_run("pane_send_keys", [pane_id, "ctrl+u"], timeout=5)
 
-        if not _herdr_ok(_herdr_run("pane_run", [pane_id, text], timeout=10)):
+        if not _herdr_pane_run_ok(_herdr_run("pane_run", [pane_id, text], timeout=10)):
             self._warn(f"send {name!r}: pane run failed")
             return False
 

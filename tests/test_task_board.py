@@ -231,6 +231,34 @@ def test_explicit_board_refuses_when_another_process_holds_the_graph_lock(sandbo
     assert r.returncode == 0 and r.stdout.strip().endswith("board.html")
 
 
+def test_explicit_board_reports_unmarked_handoff_in_one_stderr_line(sandbox):
+    """印も置けずロックも取れない回: 明示の board は stderr 1 行 (die) に印の件を含める。
+    自動の生成は今どおり warn 1 行・rc 0。"""
+    import fcntl
+    _card(sandbox, "t001", "pending")
+    plan = sandbox.root / "scripts" / "plan.sh"
+    plan.write_text(plan.read_text().replace(
+        "TASK_GRAPH_LOCK_WAIT_SECONDS = 10.0", "TASK_GRAPH_LOCK_WAIT_SECONDS = 0.3").replace(
+        "TASK_GRAPH_PENDING_LOCK_WAIT_SECONDS = 2.0", "TASK_GRAPH_PENDING_LOCK_WAIT_SECONDS = 0.3"))
+    lockfile = sandbox.graph.with_name(sandbox.graph.name + ".lock")
+    pendfile = sandbox.graph.with_name(sandbox.graph.name + ".pending.lock")
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    with open(lockfile, "a+") as lf, open(pendfile, "a+") as pf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        fcntl.flock(pf, fcntl.LOCK_EX)
+        r = sandbox.run("board")
+        assert r.returncode == 1
+        assert r.stdout.strip() == ""
+        lines = [l for l in r.stderr.splitlines() if l.strip()]
+        assert len(lines) == 1, r.stderr
+        assert "読み直しの要求も置けませんでした" in lines[0]
+        assert "別の生成が進行中" in lines[0]
+        # 自動の生成は今どおり warn 1 行・rc 0
+        r = sandbox.run("update", "t001", "--status", "blocked", "--blocked-reason", "x")
+        assert r.returncode == 0, r.stderr
+        assert r.stderr.count("読み直しの 要求も置けませんでした") == 1, r.stderr
+
+
 def test_blocked_downstream_is_listed_in_task_number_order(sandbox):
     _card(sandbox, "t001", "failed")
     _card(sandbox, "t010", "pending", ["t001"])

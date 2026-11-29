@@ -577,6 +577,9 @@ ALLOWED_DELETIONS = {
     ("lib_mux.py", "drop_pane_record", "path.unlink()"):
         "**記録 (registry/mux/<name>.json) を消す唯一の場所**。kill・解決経路・掃除が"
         "ここを通り、書き手と同じロックの内側で消す",
+    ("lib_mux.py", "_tabcreate_mark_clear", "_tabcreate_mark_path(name, repo_root).unlink()"):
+        "`<name>.tabcreate` (herdr の tab create を始めた印)。`<name>.json` ではない "
+        "(拡張子が違い、記録の sweep も kill の認可も見ない)",
     ("dispatcher.sh", "tmux_kill_window", "firstseen.unlink(missing_ok=True)"):
         "`<name>.firstseen` (dispatcher 自身の spawn 猶予マーカー)。`<name>.json` ではない",
     ("dispatcher.sh", "sweep_spawn_grace_markers", "marker.unlink(missing_ok=True)"):
@@ -711,7 +714,8 @@ def test_deletions_next_to_the_records_are_all_accounted_for():
 
 def test_the_record_is_unlinked_by_exactly_one_call():
     """lib_mux.py の削除は `drop_pane_record` の 1 か所だけ (`shutil.move` 等も含めて)。"""
-    in_lib_mux = [(fn, c) for fn, c in _deletions_in("lib_mux.py")]
+    in_lib_mux = [(fn, c) for fn, c in _deletions_in("lib_mux.py")
+                  if fn != "_tabcreate_mark_clear"]   # `.tabcreate` の印 (記録ではない。ALLOWED_DELETIONS)
     assert in_lib_mux == [("drop_pane_record", "path.unlink()")], in_lib_mux
 
 

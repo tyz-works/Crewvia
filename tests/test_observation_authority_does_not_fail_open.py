@@ -470,6 +470,9 @@ OBSERVATION_SITES: dict[tuple[str, str, str], tuple[str, str]] = {
                "\"消せた\" にはならない"),
 
     # -- lib_mux.py: pane の kill・spawn 記録 ------------------------------
+    ("lib_mux.py", "_tabcreate_mark_fresh", "path.stat()"):
+        (SAFE, "OSError (不在・読めない) は False = 印なし = 残り tab を拾わない側。"
+               "印は『拾ってよい』ための証拠なので、観測できないことを許可に潰さない"),
     ("lib_mux.py", "_proc_cwd", "os.readlink(link)"):
         (SAFE, "OSError を捕まえ _PROC_GONE (ENOENT かつ親も消滅) か "
                "_PROC_UNREADABLE の三値で返す。呼び出し側は UNREADABLE を "

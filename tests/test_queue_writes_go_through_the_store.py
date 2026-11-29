@@ -134,6 +134,8 @@ ALLOWED_WRITES: dict[tuple[str, str], tuple[int, str]] = {
     ('lib_mux.py', '_rex_spawn_lock'): (2, R_LOCK + "。registry/mux/.rex-spawn.lock (RexBackend.spawn の名前ごとの直列化。rex を呼ぶ区間を握るので記録の lock と別)"),
     ('lib_mux.py', 'write_pane_record'): (2, "registry/mux/<name>.json (spawn 記録)。mux 抽象が sweep の規則ごと唯一の定義を持つ。"
                                              "専用ロックの中で書く (§5.3 の「寄せない」)"),
+    ('lib_mux.py', '_tabcreate_mark_write'): (2, R_MARK + "。registry/mux/<name>.tabcreate (herdr の tab create を始めた印。mkdir + touch。中身なし・mtime が時刻・1 時間で失効)"),
+    ('lib_mux.py', '_tabcreate_mark_clear'): (1, R_MARK + "。上の印の撤去 (完了・再利用・失効のとき)"),
     ('lib_mux.py', 'drop_pane_record'): (1, "registry/mux/<name>.json の撤去。`expect=` で判定した記録だけを、同じロックの区間で消す"
                                             "(scripts/CLAUDE.md「mux」)"),
     ('lib_registry.py', 'with_lock'): (2, R_LOCK + "。registry/.workers.lock (workers.yaml の read-modify-write を直列化)。"

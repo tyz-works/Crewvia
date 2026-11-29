@@ -3446,6 +3446,50 @@ def _herdr_result_dict(data, key: str) -> Optional[dict]:
     return sub if isinstance(sub, dict) else None
 
 
+#: herdr: `tab create` を始めた印 (`<pane 名>.tabcreate`)。応答が読めず完了を記録できなかった回の
+#: 残り tab を、次の spawn が「私たちが作ったもの」と言える唯一の証拠。`.json` でないので記録の
+#: sweep は見ない。消え方: 読めた create の完了・残りの再利用・残りが無かったとき・期限切れ (下)。
+_TABCREATE_MARK_SUFFIX = ".tabcreate"
+_TABCREATE_MARK_MAX_AGE_SECONDS = 3600.0
+#: herdr の同名 spawn を直列にする lock (名前ごと。dot-file = 記録の sweep は見ない)。
+_HERDR_SPAWN_LOCK_TIMEOUT_SECONDS = 120.0
+
+
+def _tabcreate_mark_path(name: str, repo_root=None) -> Path:
+    return pane_record_dir(repo_root) / f"{_pane_name(name)}{_TABCREATE_MARK_SUFFIX}"
+
+
+def _tabcreate_mark_write(name: str, repo_root=None) -> bool:
+    path = _tabcreate_mark_path(name, repo_root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()   # 既存でも mtime は今になる
+        return True
+    except OSError:
+        return False
+
+
+def _tabcreate_mark_clear(name: str, repo_root=None) -> None:
+    try:
+        _tabcreate_mark_path(name, repo_root).unlink()
+    except OSError:
+        pass
+
+
+def _tabcreate_mark_fresh(name: str, repo_root=None) -> bool:
+    """True only when a readable, not-expired mark exists.  Expired ones are removed."""
+    path = _tabcreate_mark_path(name, repo_root)
+    try:
+        started = path.stat().st_mtime      # 内容は読まない (印の時刻 = mtime)
+    except OSError:
+        return False
+    age = time.time() - started
+    if age < 0 or age > _TABCREATE_MARK_MAX_AGE_SECONDS:
+        _tabcreate_mark_clear(name, repo_root)
+        return False
+    return True
+
+
 class HerdrBackend(_Backend):
     """herdr terminal workspace manager backend (Phase 2).
 
@@ -3603,7 +3647,11 @@ class HerdrBackend(_Backend):
         条件 (全部): tab list が読める・label が `name` の tab がちょうど 1 つ (tab_id が str)・
         その tab にある pane がちょうど 1 枚で label が空 (pane rename の前 = 私たちが作った素の root)。
         1 つでも崩れたら None (= 今まで通り新しい tab を作る。拾わない側)。
+        加えて crewvia 自身が tab create を始めた印 (`_tabcreate_mark_fresh`) が無ければ None
+        (人が手で付けた同じ label の tab には触らない)。
         """
+        if not _tabcreate_mark_fresh(name):
+            return None
         data = _herdr_run("tab_list", ["--workspace", ws_id], timeout=10)
         res = data.get("result") if isinstance(data, dict) else None
         tabs = res.get("tabs") if isinstance(res, dict) else None
@@ -3812,6 +3860,22 @@ class HerdrBackend(_Backend):
         return _herdr_ping()
 
     def spawn(self, name: str, cmd: str, cwd: Optional[str] = None) -> bool:
+        """Serialise same-name spawns, then `_spawn_locked`.
+
+        同じペイン名の spawn は直列 (tab create と pane rename の間に別の spawn が来て同じ pane へ
+        2 回 pane_run しない)。lock が取れなければ SPAWN_UNREADABLE で返し、黙って続行しない。
+        """
+        self.last_spawn_refusal = None
+        with _rex_spawn_lock(
+                timeout=_HERDR_SPAWN_LOCK_TIMEOUT_SECONDS,
+                lock_name=f".herdr-spawn-{_pane_name(name)}.lock") as locked:
+            if not locked:
+                self._warn(f"spawn {name!r}: could not take the spawn lock; nothing was launched")
+                self.last_spawn_refusal = SPAWN_UNREADABLE
+                return False
+            return self._spawn_locked(name, cmd, cwd)
+
+    def _spawn_locked(self, name: str, cmd: str, cwd: Optional[str] = None) -> bool:
         """Create a herdr tab named `name` and run `cmd`.
 
         Steps:
@@ -3906,10 +3970,15 @@ class HerdrBackend(_Backend):
                     warn=self._warn, name=name):
                 return False
             self._write_cache(name, left_tab_id, left_pane_id)
+            _tabcreate_mark_clear(name)
             return True
 
-        # tab create.
+        # tab create.  残りが無いのに印だけある = 古い印。新しい create の印で置き換える。
         if not self._pre_launch_ok(name):
+            return False
+        if not _tabcreate_mark_write(name):
+            self._warn(f"spawn {name!r}: could not write the tab-create mark; nothing was launched")
+            self.last_spawn_refusal = SPAWN_UNREADABLE
             return False
         tab_args = ["--workspace", ws_id, "--label", _pane_name(name), "--no-focus"]
         if cwd:
@@ -3931,8 +4000,10 @@ class HerdrBackend(_Backend):
 
         if (not tab_shape_ok or not isinstance(pane_id, str) or not pane_id
                 or not isinstance(tab_id, str)):
+            # 印は残す: tab はもう作られている (次の spawn が残りを拾う証拠)。
             self._warn(f"spawn {name!r}: could not get pane_id from tab create result")
             return False
+        _tabcreate_mark_clear(name)   # create の結果が読めた = 残りは出ない
 
         # pane rename (Phase 0: tab label does NOT propagate to pane label).
         _herdr_run("pane_rename", [pane_id, _pane_name(name)], timeout=5)
@@ -5121,9 +5192,13 @@ _REX_SPAWN_LOCK_TIMEOUT_SECONDS = 120.0
 
 
 @contextlib.contextmanager
-def _rex_spawn_lock(repo_root=None, *, timeout: float):
-    """Yield whether the spawn lock was taken (False = do not spawn)."""
-    path = pane_record_dir(repo_root) / _REX_SPAWN_LOCK_NAME
+def _rex_spawn_lock(repo_root=None, *, timeout: float,
+                    lock_name: str = _REX_SPAWN_LOCK_NAME):
+    """Yield whether the spawn lock was taken (False = do not spawn).
+
+    `lock_name` lets herdr take one lock per pane name (same mechanism, other file).
+    """
+    path = pane_record_dir(repo_root) / lock_name
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(path, "a+")

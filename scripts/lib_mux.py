@@ -1338,6 +1338,8 @@ def _pane_recognition(pane_pid, targets, *, proc_root: str):
     it has to be established positively rather than assumed.
     """
     try:
+        if isinstance(pane_pid, bool):
+            raise TypeError("bool is not a pid")   # int(True) == 1
         pane_pid = int(pane_pid)
     except (TypeError, ValueError):
         return {}, set(), f"unusable pane pid {pane_pid!r}", PANE_UNKNOWN
@@ -3454,6 +3456,9 @@ class HerdrBackend(_Backend):
     Cache is used for send/capture/pid.  list() always queries herdr live.
     kill() deletes the cache on success.
 
+    tab create の応答が読めなかった回の tab (label = ペイン名・素のシェル 1 枚) は、次の spawn が
+    `_leftover_tab_pane` で husk として再利用する (tab は増えず、kill / close の経路は足さない)。
+
     Call order for spawn():
       1. Ensure server is available (available() = True).
       2. Resolve / create workspace.
@@ -3591,6 +3596,33 @@ class HerdrBackend(_Backend):
                     "backend": "herdr",
                 }
         return None
+
+    def _leftover_tab_pane(self, ws_id: str, name: str, panes: list):
+        """`(tab_id, pane_id)` of a tab we created whose create response was unreadable, else None.
+
+        条件 (全部): tab list が読める・label が `name` の tab がちょうど 1 つ (tab_id が str)・
+        その tab にある pane がちょうど 1 枚で label が空 (pane rename の前 = 私たちが作った素の root)。
+        1 つでも崩れたら None (= 今まで通り新しい tab を作る。拾わない側)。
+        """
+        data = _herdr_run("tab_list", ["--workspace", ws_id], timeout=10)
+        res = data.get("result") if isinstance(data, dict) else None
+        tabs = res.get("tabs") if isinstance(res, dict) else None
+        if not isinstance(tabs, list):
+            return None
+        mine = [t for t in tabs if isinstance(t, dict)
+                and t.get("label") == _pane_name(name)]
+        if len(mine) != 1:
+            return None
+        tab_id = mine[0].get("tab_id")
+        if not isinstance(tab_id, str) or not tab_id:
+            return None
+        in_tab = [p for p in panes if p.get("tab_id") == tab_id]
+        if len(in_tab) != 1 or in_tab[0].get("label"):
+            return None
+        pane_id = in_tab[0].get("pane_id")
+        if not isinstance(pane_id, str) or not pane_id:
+            return None
+        return tab_id, pane_id
 
     def _resolve_ids(self, name: str) -> Optional[dict]:
         """Return {tab_id, pane_id} for `name`: record → label → record again.
@@ -3846,6 +3878,34 @@ class HerdrBackend(_Backend):
                     warn=self._warn, name=name):
                 return False
             self._write_cache(name, pane.get("tab_id") or "", existing_pane_id)
+            return True
+
+        # 前回の tab create が成功したのに応答が読めなかった回の残り (label = このペイン名の tab・
+        # 中身は素のシェル 1 枚・pane の label は空 = 上の label 照合に掛からない) を husk として再利用する。
+        # 新しい kill / tab close の経路は足さない (拾うだけ)。
+        leftover = self._leftover_tab_pane(ws_id, name, panes)
+        if leftover is not None:
+            left_tab_id, left_pane_id = leftover
+            occupant = self._pane_process_state(left_pane_id)
+            if occupant != PANE_IDLE:
+                self.last_spawn_refusal = (
+                    SPAWN_OCCUPIED if occupant == PANE_LIVE else SPAWN_UNREADABLE)
+                return False
+            self._warn(
+                f"spawn {name!r}: reusing leftover tab {left_tab_id} "
+                "(earlier tab create result was unreadable)"
+            )
+            if not self._pre_launch_ok(name):
+                return False
+            _herdr_run("pane_rename", [left_pane_id, _pane_name(name)], timeout=5)
+            if _herdr_run("pane_run", [left_pane_id, cmd], timeout=10) is None:
+                self._warn(f"spawn {name!r}: pane run failed on leftover tab")
+                return False
+            if not _wait_until_launched(
+                    lambda: self._pane_process_state(left_pane_id),
+                    warn=self._warn, name=name):
+                return False
+            self._write_cache(name, left_tab_id, left_pane_id)
             return True
 
         # tab create.
@@ -4105,7 +4165,12 @@ class HerdrBackend(_Backend):
             return tab_id, None
         try:
             shell_pid = data["result"]["process_info"]["shell_pid"]
-            return tab_id, int(shell_pid)
+            # bool は int() で 1 / 0 になる・0 以下は pid でない。bool でない正の int か数字だけの str のみ。
+            if isinstance(shell_pid, str) and shell_pid.isascii() and shell_pid.isdigit():
+                shell_pid = int(shell_pid)
+            if not _is_pos_int(shell_pid):
+                raise ValueError(f"shell_pid is not a positive int: {shell_pid!r}")
+            return tab_id, shell_pid
         except (KeyError, TypeError, ValueError) as e:
             self._warn(f"pid {name!r}: could not parse shell_pid: {e}")
             return tab_id, None

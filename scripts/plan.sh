@@ -1861,6 +1861,12 @@ def build_task_board(state):
 #: 直近の write_task_board の失敗 (無ければ None)。自動の生成は読まず、明示の `plan.sh board` だけが見る。
 _BOARD_WRITE_ERROR = None
 
+#: 直近の refresh_task_graph が「ロックが取れず、保持者に読み直しを任せて何も書かずに
+#: 引き返した」か。自動の生成では正しい (保持者が必ず読み直す) が、明示の `plan.sh board`
+#: は「この呼び出しより後の queue が board.html に入った」と言えないので、これを見て
+#: パスを印字せず非 0 で終わる。
+_TASK_GRAPH_HANDED_OFF = False
+
 
 def write_task_board(graph_path, state):
     """board.html を書く。失敗しても plan.sh の本体は止めない (tasks.json の失敗と同じ扱い)。"""
@@ -1911,6 +1917,8 @@ def refresh_task_graph():
     新しい要求が飛び込んだ」ときだけで、増えたラウンドは毎回、最新の queue を
     publish するという必要な仕事をしている。
     """
+    global _TASK_GRAPH_HANDED_OFF
+    _TASK_GRAPH_HANDED_OFF = False
     path = task_graph_path()
     lock = acquire_task_graph_lock(path)
     if lock is None:
@@ -1929,6 +1937,7 @@ def refresh_task_graph():
                     "要求も置けませんでした — 次の queue 変更まで古い姿が残りえます",
                     file=sys.stderr,
                 )
+            _TASK_GRAPH_HANDED_OFF = True
             return path  # (b) 保持者が居る。その保持者が必ず読み直す。
 
     released = False
@@ -7060,6 +7069,14 @@ def cmd_board(args):
             PRECONDITION_UNMET,
         )
     path = task_board_path(refresh_task_graph())
+    if _TASK_GRAPH_HANDED_OFF:
+        # 自分は書かず保持者に任せた回。保持者が書き終えたかを確かめられないので、
+        # 古いかもしれない board.html のパスを成功として返さない。
+        die(
+            "[plan.sh] board: 別の生成が進行中でロックを取れず、board.html を書けませんでした "
+            f"({TASK_GRAPH_LOCK_WAIT_SECONDS:g} 秒待機)。しばらくして plan.sh board をやり直してください",
+            1,
+        )
     if _BOARD_WRITE_ERROR is not None:
         # 明示の board は「書けた」ときだけパスを返す (前の board.html のパスを印字しない)
         die(f"[plan.sh] board: board.html を書けませんでした: {_BOARD_WRITE_ERROR}", 1)

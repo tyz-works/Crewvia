@@ -206,6 +206,31 @@ def test_explicit_board_fails_loudly_when_it_cannot_write(sandbox):
     assert r.returncode == 0, r.stderr
 
 
+def test_explicit_board_refuses_when_another_process_holds_the_graph_lock(sandbox):
+    import fcntl
+    import subprocess
+    import sys
+    _card(sandbox, "t001", "pending")
+    plan = sandbox.root / "scripts" / "plan.sh"
+    plan.write_text(plan.read_text().replace(
+        "TASK_GRAPH_LOCK_WAIT_SECONDS = 10.0", "TASK_GRAPH_LOCK_WAIT_SECONDS = 0.3"))
+    lockfile = sandbox.graph.with_name(sandbox.graph.name + ".lock")
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    with open(lockfile, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)  # 別の生成が進行中
+        r = sandbox.run("board")
+        assert r.returncode != 0
+        assert r.stdout.strip() == ""
+        assert "別の生成が進行中" in r.stderr
+        # 自動の生成は今どおり本体 rc 0・何も書かずに引き返す
+        r = sandbox.run("update", "t001", "--status", "blocked", "--blocked-reason", "x")
+        assert r.returncode == 0, r.stderr
+        assert not (sandbox.root / "registry" / "task-graph" / "board.html").exists()
+    # 保持者が居なくなれば明示の board は成功してパスを返す
+    r = sandbox.run("board")
+    assert r.returncode == 0 and r.stdout.strip().endswith("board.html")
+
+
 def test_blocked_downstream_is_listed_in_task_number_order(sandbox):
     _card(sandbox, "t001", "failed")
     _card(sandbox, "t010", "pending", ["t001"])

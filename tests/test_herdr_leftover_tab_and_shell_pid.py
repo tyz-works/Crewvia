@@ -199,3 +199,80 @@ def test_shell_pid_valid(monkeypatch, good, want):
     monkeypatch.setattr(lib_mux, "_herdr_run",
                         lambda *a, **k: {"result": {"process_info": {"shell_pid": good}}})
     assert b._inspect_pane(NAME) == ("t1", want)
+
+
+def test_rename_failure_after_readable_create_keeps_mark_and_refuses_second_spawn(monkeypatch):
+    """読めた create の後に pane rename が失敗 → 印は残り、次の spawn は占有 LIVE を見て断る (二重起動しない)。"""
+    fake = _Fake({"result": {"tab": {"tab_id": "t9"}, "root_pane": {"pane_id": "p9"}}})
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "pane_rename":
+            fake.calls.append((verb, list(args or [])))
+            return None                                  # rename が読めない
+        return orig(verb, args, timeout)
+
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert b.spawn(NAME, "true") is True
+    assert lib_mux._tabcreate_mark_path(NAME).exists()
+    monkeypatch.setattr(b, "_pane_process_state", lambda pid: lib_mux.PANE_LIVE)
+    assert b.spawn(NAME, "true") is False
+    assert b.last_spawn_refusal == lib_mux.SPAWN_OCCUPIED
+    assert fake.n("tab_create") == 1
+    assert fake.n("pane_run") == 1
+
+
+def test_explicit_tab_create_error_clears_the_mark(monkeypatch):
+    fake = _Fake(None)
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "tab_create":
+            fake.calls.append((verb, list(args or [])))
+            return {"error": {"code": "workspace_not_found", "message": "x"}}
+        return orig(verb, args, timeout)
+
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert b.spawn(NAME, "true") is False
+    assert not lib_mux._tabcreate_mark_path(NAME).exists()
+
+
+def test_tab_create_without_response_keeps_the_mark(monkeypatch):
+    """応答が無い (timeout 等で None) は tab が作られたかもしれない = 印は残す。"""
+    fake = _Fake(None)
+    b = _backend(monkeypatch, fake)
+    assert b.spawn(NAME, "true") is False
+    assert lib_mux._tabcreate_mark_path(NAME).exists()
+
+
+def test_pre_launch_failure_with_no_leftover_clears_a_stale_mark(monkeypatch):
+    fake = _Fake({"result": {"tab": {"tab_id": "t1"}, "root_pane": {"pane_id": "p1"}}})
+    b = _backend(monkeypatch, fake)
+    assert lib_mux._tabcreate_mark_write(NAME)            # 残りの無い古い印
+    monkeypatch.setattr(b, "_pre_launch_ok", lambda name: False)
+    assert b.spawn(NAME, "true") is False
+    assert fake.n("tab_create") == 0
+    assert not lib_mux._tabcreate_mark_path(NAME).exists()
+
+
+def test_rename_failure_on_leftover_reuse_keeps_the_mark(monkeypatch):
+    fake = _Fake({"result": {"tab": "oops"}})
+    b = _backend(monkeypatch, fake)
+    assert b.spawn(NAME, "true") is False                  # 残りができる
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "pane_rename":
+            fake.calls.append((verb, list(args or [])))
+            return None
+        return orig(verb, args, timeout)
+
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert b.spawn(NAME, "true") is True                   # 再利用
+    assert lib_mux._tabcreate_mark_path(NAME).exists()     # label が付いていないので残す
+    monkeypatch.setattr(b, "_pane_process_state", lambda pid: lib_mux.PANE_LIVE)
+    assert b.spawn(NAME, "true") is False
+    assert b.last_spawn_refusal == lib_mux.SPAWN_OCCUPIED
+    assert fake.n("tab_create") == 1

@@ -3448,7 +3448,10 @@ def _herdr_result_dict(data, key: str) -> Optional[dict]:
 
 #: herdr: `tab create` を始めた印 (`<pane 名>.tabcreate`)。応答が読めず完了を記録できなかった回の
 #: 残り tab を、次の spawn が「私たちが作ったもの」と言える唯一の証拠。`.json` でないので記録の
-#: sweep は見ない。消え方: 読めた create の完了・残りの再利用・残りが無かったとき・期限切れ (下)。
+#: sweep は見ない。消え方: 読めた create の後の pane rename が読めたとき (rename が読めなければ残す =
+#: label 空の pane は印が無いと label 照合にも残りの検査にも掛からず、生きた Worker の隣に 2 つ目を作る)・
+#: 残りの再利用で rename が読めたとき・tab create が明確に失敗したとき (exit 非 0 の JSON エラー)・
+#: 残りが見つからないまま pre-launch が失敗したとき・期限切れ (下)。次の tab create は印を書き直す。
 _TABCREATE_MARK_SUFFIX = ".tabcreate"
 _TABCREATE_MARK_MAX_AGE_SECONDS = 3600.0
 #: herdr の同名 spawn を直列にする lock (名前ごと。dot-file = 記録の sweep は見ない)。
@@ -3961,7 +3964,8 @@ class HerdrBackend(_Backend):
             )
             if not self._pre_launch_ok(name):
                 return False
-            _herdr_run("pane_rename", [left_pane_id, _pane_name(name)], timeout=5)
+            left_renamed = _herdr_run(
+                "pane_rename", [left_pane_id, _pane_name(name)], timeout=5) is not None
             if _herdr_run("pane_run", [left_pane_id, cmd], timeout=10) is None:
                 self._warn(f"spawn {name!r}: pane run failed on leftover tab")
                 return False
@@ -3970,11 +3974,14 @@ class HerdrBackend(_Backend):
                     warn=self._warn, name=name):
                 return False
             self._write_cache(name, left_tab_id, left_pane_id)
-            _tabcreate_mark_clear(name)
+            if left_renamed:
+                # label が付いた = 次からは label 照合が占有を見る。印はもう要らない。
+                _tabcreate_mark_clear(name)
             return True
 
         # tab create.  残りが無いのに印だけある = 古い印。新しい create の印で置き換える。
         if not self._pre_launch_ok(name):
+            _tabcreate_mark_clear(name)   # 残りは無かった = 古い印。tab も作っていない
             return False
         if not _tabcreate_mark_write(name):
             self._warn(f"spawn {name!r}: could not write the tab-create mark; nothing was launched")
@@ -3985,6 +3992,13 @@ class HerdrBackend(_Backend):
             tab_args += ["--cwd", cwd]
         tab_data = _herdr_run("tab_create", tab_args, timeout=10)
         if tab_data is None:
+            # 印は残す: timeout 等で応答が無いだけで、tab は作られているかもしれない。
+            self._warn(f"spawn {name!r}: tab create failed")
+            return False
+        if (isinstance(tab_data, dict) and tab_data.get("error") is not None
+                and tab_data.get("result") is None):
+            # herdr が明確にエラーを答えた (exit 非 0 の JSON エラー) = tab は作られていない。
+            _tabcreate_mark_clear(name)
             self._warn(f"spawn {name!r}: tab create failed")
             return False
 
@@ -4003,10 +4017,12 @@ class HerdrBackend(_Backend):
             # 印は残す: tab はもう作られている (次の spawn が残りを拾う証拠)。
             self._warn(f"spawn {name!r}: could not get pane_id from tab create result")
             return False
-        _tabcreate_mark_clear(name)   # create の結果が読めた = 残りは出ない
-
         # pane rename (Phase 0: tab label does NOT propagate to pane label).
-        _herdr_run("pane_rename", [pane_id, _pane_name(name)], timeout=5)
+        # 印を消すのは rename が読めたときだけ: 失敗すると pane の label は空のままで、次の spawn は
+        # 印が無ければ label 照合にも残りの検査にも掛からず 2 つ目の tab を作る (Worker の二重起動)。
+        # 印が残っていれば次の spawn は残りとして占有を見て、生きていれば SPAWN_OCCUPIED で断る。
+        if _herdr_run("pane_rename", [pane_id, _pane_name(name)], timeout=5) is not None:
+            _tabcreate_mark_clear(name)
 
         # pane run.
         run_data = _herdr_run("pane_run", [pane_id, cmd], timeout=10)

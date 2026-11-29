@@ -801,6 +801,8 @@ class FakeHerdrSpawn:
             return self.process_info
         if cmd_key == "pane_run":
             return {"result": {}}
+        if cmd_key == "tab_list":
+            return {"result": {"tabs": []}}
         if cmd_key == "tab_create":
             return {"result": {"tab": {"tab_id": "t9"}, "root_pane": {"pane_id": "p9"}}}
         if cmd_key == "pane_rename":

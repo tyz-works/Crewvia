@@ -1867,6 +1867,10 @@ _BOARD_WRITE_ERROR = None
 #: パスを印字せず非 0 で終わる。
 _TASK_GRAPH_HANDED_OFF = False
 
+#: 直近の refresh_task_graph が「読み直しの印も置けなかった」まま引き返したか。
+#: 明示の `plan.sh board` が die の 1 行にこの事実を入れる (warn を別に出さない)。
+_TASK_GRAPH_MARK_FAILED = False
+
 
 def write_task_board(graph_path, state):
     """board.html を書く。失敗しても plan.sh の本体は止めない (tasks.json の失敗と同じ扱い)。"""
@@ -1881,7 +1885,7 @@ def write_task_board(graph_path, state):
         print(f"[plan.sh warn] board.html の生成に失敗しました: {e}", file=sys.stderr)
 
 
-def refresh_task_graph():
+def refresh_task_graph(quiet_unmarked=False):
     """生成物を書き出す。読み取りごと直列化し、tmp + os.replace で置き換える。
 
     原子的な置換が防ぐのは「半端な JSON を読まれること」だけで、「先に queue を
@@ -1917,8 +1921,9 @@ def refresh_task_graph():
     新しい要求が飛び込んだ」ときだけで、増えたラウンドは毎回、最新の queue を
     publish するという必要な仕事をしている。
     """
-    global _TASK_GRAPH_HANDED_OFF
+    global _TASK_GRAPH_HANDED_OFF, _TASK_GRAPH_MARK_FAILED
     _TASK_GRAPH_HANDED_OFF = False
+    _TASK_GRAPH_MARK_FAILED = False
     path = task_graph_path()
     lock = acquire_task_graph_lock(path)
     if lock is None:
@@ -1928,6 +1933,8 @@ def refresh_task_graph():
         lock = acquire_task_graph_lock(path, wait_seconds=0.0)
         if lock is None:
             if not marked:
+                _TASK_GRAPH_MARK_FAILED = True
+            if not marked and not quiet_unmarked:
                 # (a) も (b) も成立しない唯一の形。印を置けていないので保持者は
                 # 読み直さず、この実行の変更は次に queue を触った実行まで映ら
                 # ない。**待ち続けるより古いグラフを選ぶ** — 可視化のために
@@ -7068,13 +7075,17 @@ def cmd_board(args):
             f"(CREWVIA_TASK_GRAPH_FILE=<path> plan.sh board)",
             PRECONDITION_UNMET,
         )
-    path = task_board_path(refresh_task_graph())
+    path = task_board_path(refresh_task_graph(quiet_unmarked=True))
     if _TASK_GRAPH_HANDED_OFF:
         # 自分は書かず保持者に任せた回。保持者が書き終えたかを確かめられないので、
         # 古いかもしれない board.html のパスを成功として返さない。
+        unmarked = (
+            "。読み直しの要求も置けませんでした (保持者は読み直さず、次の queue 変更まで古いままになりえます)"
+            if _TASK_GRAPH_MARK_FAILED else ""
+        )
         die(
             "[plan.sh] board: 別の生成が進行中でロックを取れず、board.html を書けませんでした "
-            f"({TASK_GRAPH_LOCK_WAIT_SECONDS:g} 秒待機)。しばらくして plan.sh board をやり直してください",
+            f"({TASK_GRAPH_LOCK_WAIT_SECONDS:g} 秒待機){unmarked}。しばらくして plan.sh board をやり直してください",
             1,
         )
     if _BOARD_WRITE_ERROR is not None:

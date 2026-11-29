@@ -276,3 +276,65 @@ def test_rename_failure_on_leftover_reuse_keeps_the_mark(monkeypatch):
     assert b.spawn(NAME, "true") is False
     assert b.last_spawn_refusal == lib_mux.SPAWN_OCCUPIED
     assert fake.n("tab_create") == 1
+
+
+def _rename_returns(fake, resp):
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "pane_rename":
+            fake.calls.append((verb, list(args or [])))
+            return resp                                  # herdr が答えたが成功ではない
+        return orig(verb, args, timeout)
+    return run
+
+
+RENAME_ERROR = {"error": {"code": "internal", "message": "x"}}
+
+
+def test_rename_error_response_after_readable_create_keeps_mark_and_refuses_second_spawn(monkeypatch):
+    """rename がエラー応答 (None ではない) を返した = 成功ではない。印を残し、2 回目は占有 LIVE で断る。"""
+    fake = _Fake({"result": {"tab": {"tab_id": "t9"}, "root_pane": {"pane_id": "p9"}}})
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", _rename_returns(fake, RENAME_ERROR))
+    assert b.spawn(NAME, "true") is True
+    assert lib_mux._tabcreate_mark_path(NAME).exists()
+    monkeypatch.setattr(b, "_pane_process_state", lambda pid: lib_mux.PANE_LIVE)
+    assert b.spawn(NAME, "true") is False
+    assert b.last_spawn_refusal == lib_mux.SPAWN_OCCUPIED
+    assert fake.n("tab_create") == 1
+    assert fake.n("pane_run") == 1
+
+
+def test_rename_error_response_on_leftover_reuse_keeps_the_mark(monkeypatch):
+    fake = _Fake({"result": {"tab": "oops"}})
+    b = _backend(monkeypatch, fake)
+    assert b.spawn(NAME, "true") is False                  # 残りができる
+    monkeypatch.setattr(lib_mux, "_herdr_run", _rename_returns(fake, RENAME_ERROR))
+    assert b.spawn(NAME, "true") is True                   # 再利用
+    assert lib_mux._tabcreate_mark_path(NAME).exists()
+    monkeypatch.setattr(b, "_pane_process_state", lambda pid: lib_mux.PANE_LIVE)
+    assert b.spawn(NAME, "true") is False
+    assert b.last_spawn_refusal == lib_mux.SPAWN_OCCUPIED
+    assert fake.n("tab_create") == 1
+
+
+@pytest.mark.parametrize("tab_list_resp", [None, {"error": {"code": "internal"}}, {"result": {"tabs": "x"}}])
+def test_pre_launch_failure_keeps_the_mark_when_tab_list_is_unreadable(monkeypatch, tab_list_resp):
+    """tab list が読めない = 残りが無いとは言えない。pre-launch が失敗しても印は消さない。"""
+    fake = _Fake(None)
+    orig = fake.run
+
+    def run(verb, args=None, timeout=None):
+        if verb == "tab_list":
+            fake.calls.append((verb, list(args or [])))
+            return tab_list_resp
+        return orig(verb, args, timeout)
+
+    b = _backend(monkeypatch, fake)
+    monkeypatch.setattr(lib_mux, "_herdr_run", run)
+    assert lib_mux._tabcreate_mark_write(NAME)
+    monkeypatch.setattr(b, "_pre_launch_ok", lambda name: False)
+    assert b.spawn(NAME, "true") is False
+    assert fake.n("tab_create") == 0
+    assert lib_mux._tabcreate_mark_path(NAME).exists()

@@ -1086,6 +1086,25 @@ def worker_start_command(task_skills, target_dir, *, bind_task=None):
     )
 
 
+def _pane_record_gone(agent_name):
+    """窓の無い Worker の mux 記録 (`registry/mux/<name>-worker.json`) が**無い**なら True (t003)。
+
+    退役した Worker は窓も記録も消えるが heartbeat は AGENT_PRESENCE_TTL (600 秒) 新しいまま残り、
+    `alive_workers` が数えて reopen した task の no_worker を最大 10 分隠した。記録は dispatcher が
+    「pane が確かに無い」と見たときにだけ消す (`reap_stale_records`) ので、窓が一時的に落ちただけの
+    Worker (記録は残る・PR #154) は数え続ける。**ファイルの有無だけ**を見る: 読めない・壊れている記録は
+    「ある」= 数える側 (空に倒さない)。判定できない (lib が無い・例外) も False = 数える側。
+    no_worker の判定だけが使う (alive の定義 `lib_worker_target.alive_workers` は sweep などと共有なので変えない)。
+    """
+    path_of = getattr(_lib_mux_mod, 'pane_record_path', None)
+    if path_of is None:
+        return False
+    try:
+        return not path_of(f"{agent_name}-worker", repo_root=REPO_ROOT).exists()
+    except Exception:  # noqa: BLE001 — 判定できないときは数える側
+        return False
+
+
 def sweep_stale_target_records(alive_workers):
     """生きていない Worker の古い target_dir 記録を片付ける (t009)。判定は lib 1 つ、例外は出さない。
 
@@ -3257,8 +3276,10 @@ def dispatch():
             continue
         # can_handle: True if any alive worker (window exists OR heartbeat recent) has skills ⊇ task_skills
         # #21: skill に加えて TARGET_DIR の記録も合う Worker だけが「担当できる」。
+        # 窓が無く mux の記録も無い Worker (退役済み) は、heartbeat が新しくても数えない (t003)。
         skill_ok = [
             name for name in _alive_workers
+            if name in _window_agent_names or not _pane_record_gone(name)
             if (workers.get(name) or {}).get('role', 'worker') == 'worker'
             and task_skills.issubset(set((workers.get(name) or {}).get('skills') or []))
         ]

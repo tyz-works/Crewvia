@@ -41,6 +41,14 @@ DIRECTOR = "Sora-director"
 SLUG = "20261130-no-worker-retired"
 
 
+def _put_roster(root: Path) -> None:
+    """名簿は lib_registry の書き込み口で作る (生の write_text は scripts/test_registry_lock.sh が検出する)。"""
+    import lib_registry
+    lib_registry.write(
+        str(root / "registry" / "workers.yaml"), "", [AGENT],
+        {AGENT: {"name": AGENT, "skills": ["code"], "task_count": 0, "last_active": ""}})
+
+
 class FakeMux:
     def __init__(self, windows=None):
         self.windows = list(windows or [])
@@ -91,8 +99,7 @@ def _build_repo(tmp_path: Path) -> Path:
         "---\nid: t001\ntitle: reopened work\nskills: [code]\npriority: high\n"
         "status: pending\nblocked_by: []\ntarget_dir: null\nworker: null\n"
         "started_at: null\ncompleted_at: null\n---\n\n## Description\nwork\n\n## Result\n")
-    (root / "registry" / "workers.yaml").write_text(
-        f"workers:\n  - name: {AGENT}\n    skills: [code]\n    experience: 0\n")
+    _put_roster(root)
     # 退役直後を模す: heartbeat は新しい (退役の数十秒前に tool を叩いた)
     (root / "registry" / "heartbeats" / AGENT).write_text("alive")
     os.utime(root / "registry" / "heartbeats" / AGENT, (time.time() - 60,) * 2)

@@ -67,6 +67,7 @@ def pytest_configure(config):
     # 構造ガード (全ファイルを走査する単一定義・呼び出し元の許可表・読み書きの入口の検査)。
     # `python3 -m pytest tests/ -m structural` が push 前の 1 コマンド (knowledge/ci-wait-operations.md §3)。
     # 新しいガードは module の `pytestmark = pytest.mark.structural` (または関数に @pytest.mark.structural) で足す。
+    config.addinivalue_line("markers", "real_checkout: lib_mux._own_repo_root() の本物の答え (この checkout) を意図して使う。autouse の registry/mux 隔離から外す")
     config.addinivalue_line("markers", "structural: 全ファイルを走査する構造ガード (push 前に -m structural で回す)")
     os.environ["CREWVIA_MUX_TEST_ISOLATION"] = "1"
     os.environ["CREWVIA_TMUX_SESSION"] = TEST_DESTINATION
@@ -135,6 +136,35 @@ def pytest_terminal_summary(terminalreporter):
         terminalreporter.write_sep("-", "structural guards: inspected counts")
         for line in report:
             terminalreporter.write_line(line)
+
+
+#: 本物の checkout (`lib_mux._own_repo_root()` の本物の答え) を意図して読むテストは、これを付けて
+#: autouse の隔離から外れる。付けるときは理由を 1 行書く。
+REAL_CHECKOUT_MARK = "real_checkout"
+
+
+@pytest.fixture(autouse=True)
+def _registry_mux_isolated_from_checkout(request, tmp_path_factory, monkeypatch):
+    """pytest は本物の checkout の `registry/mux` に何も書かない (lock・印・記録)。
+
+    `lib_mux` の spawn lock (`.herdr-spawn-*.lock`)・`.tabcreate` の印・pane 記録は
+    `_own_repo_root()` (= `lib_mux.py` の置き場所) の下の `registry/mux` に書かれる。
+    隔離しないテストは、本物の checkout にそれらを残していた (#458 の P3)。ここで
+    `_own_repo_root` をテストごとの tmp に向ける。個別のテストが自分で
+    `monkeypatch.setattr(lib_mux, "_own_repo_root", ...)` するのは自由 (後から効く)。
+    本物の checkout を読むテストは `@pytest.mark.real_checkout` で外す。
+    subprocess の CLI にはこの差し替えは届かない (そのテストは `--repo-root` で自分の root を渡す)。
+    """
+    if request.node.get_closest_marker(REAL_CHECKOUT_MARK) is not None:
+        return
+    import sys
+    scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import lib_mux
+    from pathlib import Path
+    root = Path(tmp_path_factory.mktemp("own_repo_root"))
+    monkeypatch.setattr(lib_mux, "_own_repo_root", lambda: root)
 
 
 @pytest.fixture

@@ -13,6 +13,12 @@ root の `CLAUDE.md` から移した、テスト専用の規則。設計と経�
 | `CREWVIA_CI_ALLOW_GH_IN_TESTS` | テスト中（`CREWVIA_MUX_TEST_ISOLATION`）は、これが `1` のときだけ `lib_ci_status` が gh を呼ぶ。立てるのは gh を stub にしたテストだけ（`tests/test_ci_status.py`）。無ければ dispatcher のサイクルを回す既存テストが本物の GitHub に問い合わせない |
 | `CREWVIA_MUX_PANE_PREFIX` | ペイン名の名前空間。**本番は空 (no-op)**。設定すると `spawn("dispatcher")` が `<prefix>dispatcher` に解決され、本番のペイン名そのものが到達不能になる |
 
+- **pytest は本物の checkout の `registry/mux` に何も書かない**: `conftest.py` の autouse fixture
+  (`_registry_mux_isolated_from_checkout`) が `lib_mux._own_repo_root` をテストごとの tmp に向ける（lock・`.tabcreate` の印・pane 記録）。
+  個別に `monkeypatch.setattr(lib_mux, "_own_repo_root", ...)` するのは自由。本物の checkout を意図して使うテストだけ
+  `@pytest.mark.real_checkout` で外す（理由を書く）。**subprocess の CLI には届かない**ので、`fixture_tree.copy_plan_tree(tmp)` した
+  scripts を走らせる（`test_mux_production_safety.py` の型）。検査: `tests/test_pytest_leaves_checkout_registry_mux_alone.py`。
+
 - 本番宛先名（`Sora-director` 等）の拒否は `CREWVIA_MUX_TEST_ISOLATION=1` のときだけ働く
   （`_guard_test_isolation`）。環境変数なしなら本番の Director に実際にキーが届くので、mux を試すときは
   必ず自分が起動した Worker の pane に向けること。

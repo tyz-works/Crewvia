@@ -46,6 +46,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import lib_daemon_watch as dw  # noqa: E402
 import lib_mux  # noqa: E402
+import fixture_tree  # noqa: E402
 
 from conftest import PRODUCTION_DESTINATION, fake_tmux_if_shell  # noqa: E402
 
@@ -425,26 +426,27 @@ def test_the_isolated_shape_still_works_end_to_end(stub_tmux, healthy_repo,
     env["CREWVIA_MUX_TEST_ISOLATION"] = "1"
     env["CREWVIA_STUB_PANE_PID"] = str(idle_pane_shell)
 
-    # The CLI runs in its own process, so `_own_repo_root()` is this checkout
-    # and no monkeypatch can move it.  The pane is only destroyable if this
-    # checkout recorded creating it (t040), so write that record where the
-    # subprocess will look — under the namespaced name, which is why it can
-    # never collide with a production record.
-    record = lib_mux.pane_record_dir() / f"{env['CREWVIA_MUX_PANE_PREFIX']}{dw.DAEMON_DISPATCHER}.json"
+    # The CLI runs in its own process, so no monkeypatch can move `_own_repo_root()` (the
+    # location of the lib_mux.py it runs).  Run it from a copy of the scripts inside
+    # `healthy_repo`: its own root is then the tmp repo, and the record, `.records.lock` and
+    # spawn lock land there — never in the real checkout's registry/mux.  The pane is only
+    # destroyable if this checkout recorded creating it (t040), so write that record where the
+    # subprocess will look — under the namespaced name, which is why it can never collide
+    # with a production record.
+    fixture_tree.copy_plan_tree(healthy_repo)
+    record_dir = healthy_repo / "registry" / "mux"
+    record = record_dir / f"{env['CREWVIA_MUX_PANE_PREFIX']}{dw.DAEMON_DISPATCHER}.json"
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps({
         "handle": "@1", "tab_id": "@1", "pane_id": "", "backend": "tmux",
-        "checkout": str(lib_mux._own_repo_root().resolve()),
+        "checkout": str(healthy_repo.resolve()),
         "server": {"endpoint": STUB_SERVER[0], "generation": STUB_SERVER[1]},
         "created_at": "2026-09-23T00:00:00Z",
     }), encoding="utf-8")
-    try:
-        out = subprocess.run(
-            [sys.executable, str(SCRIPTS / "lib_daemon_watch.py"), "restart",
-             dw.DAEMON_DISPATCHER, "--repo-root", str(healthy_repo)],
-            capture_output=True, text=True, timeout=60, env=env)
-    finally:
-        record.unlink(missing_ok=True)
+    out = subprocess.run(
+        [sys.executable, str(healthy_repo / "scripts" / "lib_daemon_watch.py"), "restart",
+         dw.DAEMON_DISPATCHER, "--repo-root", str(healthy_repo)],
+        capture_output=True, text=True, timeout=60, env=env)
 
     log = stub_tmux["log"].read_text(encoding="utf-8")
     assert "kill-window" in log, (out.stdout, out.stderr, log)

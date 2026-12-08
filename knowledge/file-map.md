@@ -195,6 +195,10 @@ watchdog がメモリ上で最大 1800 秒再送する。台帳の書き手は d
 書き換えはすべて `told_lock()`（`lib_daemon_state.py`）の中。`kind=timeout` は 24 時間
 prune されない。設計: `knowledge/daemon-authority.md` §7-18
 
+### `watch_mission.sh` / `wait_pid.sh` / `wait_ci_gate.sh`
+
+定型の待ちの共通スクリプト（`bash scripts/…` で呼ぶ・実行ビットなし）。mission の status 変化の監視（card は `lib_task_cards` 経由・読めない card は `UNREADABLE`）/ pid での終了待ち（`pgrep -f` を使わない）/ `plan.sh ci-gate` の引き直し（結論の出ない DENY の間だけ待つ）。設計・使い方: `knowledge/common-wait-scripts.md`
+
 ### `lib_daemon_watch.py`
 
 dispatcher と watchdog の相互監視（heartbeat・respawn・自己申告・

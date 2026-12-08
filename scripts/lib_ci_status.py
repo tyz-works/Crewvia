@@ -449,6 +449,24 @@ def gate_verdict(record, *, pr_head, now, scope, config=None, max_age=GATE_MAX_A
     return True, 'ok'
 
 
+#: 結論の出ていない `gate_verdict` の理由 (待てば変わりうる)。`wait_ci_gate.sh` が「引き直す」かの判定に使う**唯一の定義**
+#: (wait 側に語を書き写さない)。`failed` / `no_required_check_config` / 他の `unknown:*` は結論。
+GATE_WAIT_REASONS = frozenset({'running', 'none', 'stale', 'head_mismatch', 'no_required_check', 'unknown:no_record'})
+#: 一過性の取得の失敗 (`run_gh` の固定語。`gh_pr_not_found` / `gh_blocked_in_tests` は終端なので含めない)。
+#: `fetch_pr_head` の失敗は `unknown:<語>`、dispatcher の記録の `state=unknown` の `reason` も同じ語。
+_TRANSIENT_GH_RE = re.compile(r'gh_timeout|gh_unavailable|gh_exit_[0-9]+')
+
+
+def gate_reason_is_waitable(reason):
+    """`gate_verdict` / `plan.sh ci-gate` の理由の固定語が「結論ではない (待てば変わる)」か。待ちの引き直しだけに使う
+    (門の判定そのものではない・待ちを解く / done にする / Rule 5 を黙らせることには使わない)。"""
+    if not isinstance(reason, str):
+        return False
+    if reason in GATE_WAIT_REASONS:
+        return True
+    return reason.startswith('unknown:') and _TRANSIENT_GH_RE.fullmatch(reason[len('unknown:'):]) is not None
+
+
 #: 承認 head を残す review 系 task の skill (設計 §2.5)。PR に紐づく (card の `pr_number` が同じ) これらが比較の対象。
 APPROVAL_SKILLS = ('review', 'codex-review', 'qa')
 #: 承認 head の理由の固定語 (`gate_verdict` の理由とは別の欄。`plan.sh ci-gate` の 2 行目と `merge-ready` の条件に使う)。

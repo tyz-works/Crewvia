@@ -127,7 +127,9 @@ def test_fetch_pr_head_failures_are_reasons_not_exceptions(monkeypatch, tmp_path
 @pytest.mark.structural
 def test_nobody_calls_the_gate_yet():
     """B は『誰も呼ばない』PR。呼び出し元を足すのは C (dispatcher の通知)。足すなら許可表を意図して広げる。"""
-    allowed = {"scripts/lib_ci_status.py", "scripts/plan.sh"}
+    # scripts/wait_ci_gate.sh は `plan.sh ci-gate` を引き直すだけの待ちラッパー (Director の merge 前の定型の待ち。
+    # 判定は plan.sh の 1 か所・待ちを解く / done にする / Rule 5 を黙らせる用途ではない。knowledge/common-wait-scripts.md)。
+    allowed = {"scripts/lib_ci_status.py", "scripts/plan.sh", "scripts/wait_ci_gate.sh"}
     hits = set()
     for p in list((REPO_ROOT / "scripts").rglob("*")) + list((REPO_ROOT / "hooks").rglob("*")):
         if p.is_file() and p.suffix in {".py", ".sh"} or p.name == "plan.sh":

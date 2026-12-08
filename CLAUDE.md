@@ -75,6 +75,7 @@ scripts/
   plan.sh               タスクプラン CLI（per-task / multi-mission、task-graph 再生成）
   dispatcher.sh         常駐の割り当て判定者（queue を読む唯一のデーモン）
   watchdog.py           Worker 生存監視・終了の唯一の実行者
+  watch_mission.sh / wait_pid.sh / wait_ci_gate.sh  定型の待ち（`bash scripts/…` で呼ぶ。pgrep -f で待たない・card を sed で読まない。knowledge/common-wait-scripts.md）
   lib_daemon_watch.py   dispatcher / watchdog の相互監視・restart
   lib_retirement.py     retirement marker（dispatcher が判定 → watchdog が実行）
   lib_task_cards.py     queue / registry / config を読む唯一の入口
@@ -149,6 +150,7 @@ registry/ workers.yaml（git 管理外・無ければ lib_registry が空から�
 | `CREWVIA_MUX_RECORD_SWEEP` | 失効した mux spawn 記録（`registry/mux/*.json`）**と** Rule 5 のマーカー（`*.state.json` / `*.job-since.json` / `*.usage-limit.json`）の掃除の停止スイッチ。`0` でどちらの掃除も何も見ず何も消さない（既定は有効）。**止まるのは掃除だけ**で、記録の書き込みロックは常に働く。dispatcher は cycle ごとに新しい python なので dispatcher の env に足して再起動すれば効く。`start.sh` は env をそのまま読む。掃除は消す側の 1 者なので食い違っても危険な側には倒れない（規則を共有する `lib_dep_rules` 等に env スイッチを付けない理由と逆）。`knowledge/daemon-authority.md` §7-14 / `knowledge/rule5-state-marker-sweep.md` |
 | `CREWVIA_MUX_TEST_ISOLATION` | **テスト専用**。テスト中の印（`tests/conftest.py` が置く）。立っている間、本番の宛先名を指す mux verb は拒否される。**本番で設定するな**。詳細: `tests/CLAUDE.md` |
 | `CREWVIA_PYTEST_WORKSPACE_SWEEP` | **テスト専用**。pytest 終了時の残骸掃除の停止スイッチ（`0` で止まる）。**本番で設定するな**。詳細: `tests/CLAUDE.md` |
+| `WAIT_PID_PROC_ROOT` | **テスト専用**。`scripts/wait_pid.sh` が見る `/proc` の差し替え先。`CREWVIA_MUX_TEST_ISOLATION` が立つときだけ読む。**本番で設定するな**（無視される）。`knowledge/common-wait-scripts.md` |
 | `CREWVIA_CI_ALLOW_GH_IN_TESTS` | **テスト専用**。テスト中（`CREWVIA_MUX_TEST_ISOLATION`）に CI の取得が gh を呼んでよい印（stub を置いたテストだけが立てる）。**本番で設定するな**（本番では読まれない）。`knowledge/ci-status.md` |
 | `CREWVIA_MUX_PANE_PREFIX` | **テスト専用**。ペイン名の名前空間。**本番は空**（設定すると本番のペイン名が到達不能になる）。詳細: `tests/CLAUDE.md` |
 | `NTFY_URL` | ntfy サーバーの URL。`approval_channel.ntfy.url` より優先 |

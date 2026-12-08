@@ -203,7 +203,7 @@ def test_ci_gate_waits_through_inconclusive_then_pass(tmp_path):
 @pytest.mark.parametrize("reason", ["failed", "unknown:gh_pr_not_found", "no_required_check_config", "unknown:no_pr_head", "unknown:state_unreadable"])
 def test_ci_gate_conclusive_deny_exits_1_at_once(tmp_path, reason):
     sh, cnt = _gate_tree(tmp_path, [(1, f"ci-gate: DENY PR #7 {reason}")])
-    r = _run([sh, 7, "--interval", "1"])
+    r = _run([sh, 7, "--interval", "1", "--timeout", "5"])
     assert r.returncode == 1 and r.stdout.strip() == f"ci-gate: DENY PR #7 {reason}"
     assert cnt.read_text().strip() == "1"
 
@@ -249,7 +249,28 @@ def test_wait_pid_detects_pid_reuse_by_starttime(tmp_path):
     p = subprocess.Popen(["bash", "-c", f"sleep 2; echo '{fields(2000)}' > {proc}/stat"])
     try:
         r = _run([SCRIPTS / "wait_pid.sh", 4242, "--timeout", "15"],
-                 env=_env(WAIT_PID_PROC_ROOT=str(tmp_path / "proc")))
+                 env=_env(WAIT_PID_PROC_ROOT=str(tmp_path / "proc"), CREWVIA_MUX_TEST_ISOLATION="1"))
     finally:
         p.wait()
     assert r.returncode == 0 and "再利用" in r.stdout
+
+
+def test_wait_pid_stderr_is_empty_for_missing_and_finished_pid():
+    """居ない pid・正常終了で stderr に何も出ない (|| return 1 がコメントに入ると unbound variable が出る)。"""
+    r = _run([SCRIPTS / "wait_pid.sh", 2147483646])
+    assert r.returncode == 0 and r.stderr == ""
+    p = subprocess.Popen(["sleep", "1"])
+    r = _run([SCRIPTS / "wait_pid.sh", p.pid, "--timeout", "15"])
+    p.wait()
+    assert r.returncode == 0 and r.stderr == ""
+
+
+def test_wait_pid_ignores_proc_root_outside_test_isolation(tmp_path):
+    """CREWVIA_MUX_TEST_ISOLATION が無ければ WAIT_PID_PROC_ROOT は読まない (本物の /proc を見る)。"""
+    p = subprocess.Popen(["sleep", "30"])
+    try:
+        r = _run([SCRIPTS / "wait_pid.sh", p.pid, "--timeout", "1"],
+                 env=_env(WAIT_PID_PROC_ROOT=str(tmp_path / "nope")))
+    finally:
+        p.kill(); p.wait()
+    assert r.returncode == 1 and "timeout" in r.stdout

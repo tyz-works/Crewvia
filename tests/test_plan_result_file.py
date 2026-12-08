@@ -247,6 +247,45 @@ def test_done_rejects_unusable_result_file_and_writes_nothing(sb, label):
     assert sb.status() == "in_progress"
 
 
+STDIN_SPELLINGS = ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/self/../self/fd/0"]
+
+
+@pytest.mark.parametrize("spelling", STDIN_SPELLINGS)
+@pytest.mark.parametrize("flag_cmd", ["done", "needs-director"])
+def test_result_file_pointing_at_stdin_is_rejected_and_writes_nothing(sb, spelling, flag_cmd):
+    """`--result-file /dev/stdin` は python から見て plan.sh 自身 (12-08 pw-elni t005)。断って `-` を案内する。"""
+    in_progress_task(sb)
+    before = sb.frozen()
+    tail = ["--no-pr", "テスト"] if flag_cmd == "done" else []
+    r = sb.plan(flag_cmd, "t001", "--result-file", spelling, "--mission", MISSION, *tail,
+                stdin="本物の Result\n")
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert "--result-file -" in r.stderr
+    assert sb.frozen() == before
+    assert sb.status() == "in_progress"
+
+
+def test_notes_file_pointing_at_stdin_is_rejected_and_writes_nothing(sb):
+    in_progress_task(sb)
+    _ok(sb.plan("ready-for-verification", "t001", "--mission", MISSION))
+    before = sb.frozen()
+    r = sb.plan("verify-result", "t001", "pass", "--mission", MISSION,
+                "--notes-file", "/dev/stdin", stdin="notes\n")
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert "--notes-file -" in r.stderr
+    assert sb.frozen() == before
+
+
+def test_stdin_dash_and_regular_file_still_work_next_to_the_stdin_guard(sb):
+    in_progress_task(sb, n=2)
+    _ok(sb.plan("done", "t001", "--result-file", "-", "--mission", MISSION,
+                "--no-pr", "テスト", stdin="stdin の Result\n"))
+    assert "stdin の Result" in sb.card()
+    p = _file(sb, "result.md", "ファイルの Result\n")
+    _ok(sb.plan("done", "t002", "--result-file", str(p), "--mission", MISSION, "--no-pr", "テスト"))
+    assert "ファイルの Result" in sb.card("t002")
+
+
 @pytest.mark.parametrize("label", ["empty", "non-utf8"])
 def test_stdin_empty_or_non_utf8_is_rejected_and_writes_nothing(sb, label):
     in_progress_task(sb)

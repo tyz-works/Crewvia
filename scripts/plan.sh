@@ -5125,6 +5125,26 @@ def _gate_terminal_report(kind, meta, report):
 # needs-director command
 # ---------------------------------------------------------------------------
 
+_STDIN_PATH_RE = re.compile(r'^/(?:dev/(?:stdin|fd/0)|proc/(?:self|thread-self|\d+)/fd/0)$')
+
+
+def _path_points_at_python_stdin(path):
+    """`--result-file` の値が、この python 自身の標準入力 (= plan.sh のソースのヒアドキュメント) を指すか。
+
+    plan.sh は python のコードを標準入力で渡すので、python から見た `/dev/stdin` 等は呼び出し元の標準入力ではなく
+    plan.sh 自身 (約 8000 行)。そのまま読むと Result が plan.sh のソースになる (12-08 pw-elni t005)。呼び出し元の
+    標準入力は `-` だけが読む (fd 3)。判定は名前 (`/dev/stdin` `/dev/fd/0` `/proc/<pid|self>/fd/0`) と、
+    stat が fd 0 と同じ実体かどうか (別名・symlink 経由) の両方。1 か所。
+    """
+    if _STDIN_PATH_RE.match(os.path.normpath(path)):
+        return True
+    try:
+        st, st0 = os.stat(path), os.fstat(0)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) == (st0.st_dev, st0.st_ino)
+
+
 def read_body_arg(opts, file_flag, inline, inline_desc):
     """Result / 理由 / notes の本文を、位置引数かファイル (`-` = 標準入力) から 1 つ受け取る (C1)。
 
@@ -5142,6 +5162,9 @@ def read_body_arg(opts, file_flag, inline, inline_desc):
         return inline
     if inline is not None:
         _usage_exit(f"{file_flag} と {inline_desc} は同時に指定できません")
+    if path != '-' and _path_points_at_python_stdin(path):
+        _usage_exit(f"{file_flag} {path}: 標準入力を指すパスは使えません (python から見た標準入力は plan.sh 自身)。"
+                    f"標準入力から渡すなら {file_flag} - を使ってください")
     if path == '-':
         try:
             with os.fdopen(os.dup(3), 'rb') as f:

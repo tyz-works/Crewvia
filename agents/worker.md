@@ -675,6 +675,8 @@ echo "[worker] PR created: $PR_URL"
 
 #### Step 1b: ローカル確認（CI は待たない）
 
+**定型の待ちは共通スクリプト 3 本を使う**（`bash scripts/watch_mission.sh <slug>` / `bash scripts/wait_pid.sh <pid>` / `bash scripts/wait_ci_gate.sh <pr>`。実行ビットは無いので `bash` を付ける。設計: `knowledge/common-wait-scripts.md`）。**`pgrep -f` で待たない**（Monitor 自身のコマンド行に一致して終わらない）。起動側は `cmd & echo $!` で pid を記録してから `wait_pid.sh` に渡す。**card を `sed` / `grep` で読まない**（`plan.sh status` / `watch_mission.sh` を使う）。
+
 **CI を待たない。** push した PR の CI は dispatcher が毎サイクル見ており、結果（`ci-failed` / `ci-green` / `merge-ready` / `ci-unknown`）は dispatcher が Director に通知する。Worker は **CI より速く確かめられるものだけ** 確かめて done する（設計: `knowledge/ci-wait-operations.md` §3）:
 
 1. 触ったファイルに対応する pytest（`tests/test_<module>*.py` と、触った module を import するテスト）を流す

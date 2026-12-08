@@ -75,6 +75,7 @@ scripts/
   plan.sh               タスクプラン CLI（per-task / multi-mission、task-graph 再生成）
   dispatcher.sh         常駐の割り当て判定者（queue を読む唯一のデーモン）
   watchdog.py           Worker 生存監視・終了の唯一の実行者
+  watch_mission.sh / wait_pid.sh / wait_ci_gate.sh  定型の待ち（`bash scripts/…` で呼ぶ。pgrep -f で待たない・card を sed で読まない。knowledge/common-wait-scripts.md）
   lib_daemon_watch.py   dispatcher / watchdog の相互監視・restart
   lib_retirement.py     retirement marker（dispatcher が判定 → watchdog が実行）
   lib_task_cards.py     queue / registry / config を読む唯一の入口

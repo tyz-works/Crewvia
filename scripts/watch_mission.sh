@@ -44,8 +44,10 @@ tasks_dir = os.path.join(mission_dir, 'tasks')
 
 def snapshot():
     """(行, 全終端か)。None = mission が無い。"""
-    if not os.path.isdir(mission_dir):
-        return None
+    try:
+        os.stat(mission_dir)
+    except FileNotFoundError:
+        return None          # ENOENT だけが「無い」。EACCES 等は例外のまま (読めないを無いに潰さない)
     cards = tc.list_task_cards(tasks_dir, warn=lambda m: None)
     parts, all_terminal = [], bool(cards)
     for meta, _body in cards:

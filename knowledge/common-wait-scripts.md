@@ -38,7 +38,7 @@ bash scripts/wait_pid.sh "$(cat /tmp/job.pid)" --timeout 3600
 ### `bash scripts/wait_ci_gate.sh <pr> [--repo owner/name | --target-dir dir] [--timeout 秒] [--interval 秒]`
 
 `plan.sh ci-gate` を引き直し続け、**結論の出ない DENY の間は待つ**。PASS か結論の出た DENY で `ci-gate:` の行をそのまま出して終わる（PASS = 0・DENY = 1・timeout = 3・使い方の誤り = 2）。
-待つ理由の固定語（`lib_ci_status.gate_verdict` が返す語）: `running` / `none` / `stale` / `head_mismatch` / `no_required_check` / `unknown:no_record`。それ以外（`failed`・`no_required_check_config`・他の `unknown:*`）は結論として即終了する。分けるのは `case` の完全一致で、部分一致を増やさない。
+待つか結論かの判定は `lib_ci_status.gate_reason_is_waitable` の 1 か所（`GATE_WAIT_REASONS` = `running` / `none` / `stale` / `head_mismatch` / `no_required_check` / `unknown:no_record`、と一過性の取得失敗 `unknown:gh_timeout` / `gh_unavailable` / `gh_exit_N`）。スクリプトは語を持たず python で呼ぶだけ。それ以外（`failed`・`no_required_check_config`・`gh_pr_not_found`・他の `unknown:*`）は結論として即終了する。`plan.sh` の stderr は捨てず、結論で終わるとき stderr に流す（使い方の誤りの理由が見える）。最初の判定が `unknown:no_record` なら「PR 番号・--repo の打ち間違いかも」と 1 行出して待つ。
 門の判定そのものは `plan.sh ci-gate` の 1 か所で、このスクリプトは条件を持たない。**待ちを解く・done にする・Rule 5 を黙らせることには使わない**（`knowledge/ci-wait-operations.md` §2.2）。PASS の head は `gh pr merge --match-head-commit` にそのまま渡す。
 
 ## Monitor との組み合わせ

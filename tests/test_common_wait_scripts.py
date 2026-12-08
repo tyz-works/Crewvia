@@ -173,6 +173,8 @@ def _gate_tree(tmp_path, outputs):
     d = tmp_path / "scripts"
     d.mkdir()
     shutil.copy2(SCRIPTS / "wait_ci_gate.sh", d)
+    for lib in SCRIPTS.glob("lib_*.py"):      # lib_ci_status.py が読む lib ごと (実物を見る)
+        (d / lib.name).symlink_to(lib)
     cnt = tmp_path / "count"
     cnt.write_text("0")
     cases = "\n".join(f"    {i}) echo '{line}'; exit {rc} ;;" for i, (rc, line) in enumerate(outputs))
@@ -198,7 +200,7 @@ def test_ci_gate_waits_through_inconclusive_then_pass(tmp_path):
     assert "ci-gate 7 --repo o/n" in (tmp_path / "args").read_text()
 
 
-@pytest.mark.parametrize("reason", ["failed", "no_required_check_config", "unknown:no_pr_head", "unknown:state_unreadable"])
+@pytest.mark.parametrize("reason", ["failed", "unknown:gh_pr_not_found", "no_required_check_config", "unknown:no_pr_head", "unknown:state_unreadable"])
 def test_ci_gate_conclusive_deny_exits_1_at_once(tmp_path, reason):
     sh, cnt = _gate_tree(tmp_path, [(1, f"ci-gate: DENY PR #7 {reason}")])
     r = _run([sh, 7, "--interval", "1"])
@@ -212,3 +214,42 @@ def test_ci_gate_timeout_and_usage(tmp_path):
     assert r.returncode == 3 and "running" in r.stdout
     assert _run([sh]).returncode == 2
     assert _run([sh, "x"]).returncode == 2
+
+
+@pytest.mark.parametrize("reason", ["unknown:gh_timeout", "unknown:gh_exit_1", "unknown:gh_unavailable", "unknown:no_record"])
+def test_ci_gate_waits_through_transient_failures(tmp_path, reason):
+    sh, cnt = _gate_tree(tmp_path, [(1, f"ci-gate: DENY PR #7 {reason}"), (0, "ci-gate: PASS PR #7 head=" + "b" * 40)])
+    r = _run([sh, 7, "--interval", "1", "--timeout", "30"])
+    assert r.returncode == 0 and cnt.read_text().strip() == "2"
+    if reason == "unknown:no_record":
+        assert "記録がまだ無い" in r.stdout
+
+
+def test_ci_gate_passes_plan_sh_stderr_on_conclusion(tmp_path):
+    sh, _ = _gate_tree(tmp_path, [(1, "")])
+    p = tmp_path / "scripts" / "plan.sh"
+    p.write_text('#!/usr/bin/env bash\necho "usage: bad --repo" >&2\nexit 1\n')
+    r = _run([sh, 7, "--interval", "1"])
+    assert r.returncode == 1 and "unknown:no_output" in r.stdout and "usage: bad --repo" in r.stderr
+
+
+def test_wait_set_is_defined_only_in_lib():
+    import re
+    text = (SCRIPTS / "wait_ci_gate.sh").read_text()
+    assert not re.search(r"head_mismatch|no_required_check|gh_timeout", "\n".join(
+        ln for ln in text.splitlines() if not ln.lstrip().startswith("#")))
+
+
+def test_wait_pid_detects_pid_reuse_by_starttime(tmp_path):
+    """starttime が変わったら元のプロセスは終わっている (pid の再利用)。判定を消すと timeout になり赤。"""
+    proc = tmp_path / "proc" / "4242"
+    proc.mkdir(parents=True)
+    fields = lambda st: "4242 (a b) S " + " ".join(["0"] * 18 + [str(st)] + ["0"] * 5)
+    (proc / "stat").write_text(fields(1000))
+    p = subprocess.Popen(["bash", "-c", f"sleep 2; echo '{fields(2000)}' > {proc}/stat"])
+    try:
+        r = _run([SCRIPTS / "wait_pid.sh", 4242, "--timeout", "15"],
+                 env=_env(WAIT_PID_PROC_ROOT=str(tmp_path / "proc")))
+    finally:
+        p.wait()
+    assert r.returncode == 0 and "再利用" in r.stdout

@@ -29,7 +29,7 @@ if [ -n "$timeout" ]; then case "$timeout" in *[!0-9]*) usage ;; esac; fi
 # 最後の ')' の後ろから数える (')' の後ろの先頭が state = 3 番目、starttime = 22 番目 = 20 個目)。
 statline() {
   local s
-  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=$(cat "${WAIT_PID_PROC_ROOT:-/proc}/$1/stat" 2>/dev/null)   # WAIT_PID_PROC_ROOT はテスト専用 (本番で設定しない) || return 1
   s=${s##*) }
   set -- $s
   echo "$1 ${20}"

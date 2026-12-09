@@ -1055,20 +1055,23 @@ B は 1 本目の実装 PR (§17.11 の PR-1) で先に直す。
 | 項目 | 推奨 | 他の選択肢と捨てた理由 |
 |---|---|---|
 | 置き場所 | **target repo の中 `<target repo root>/.claude/worktrees/<mission>/<tNNN>-<task_slug>`** (crewvia 本体と同じ式。`worktree_root` の既定値。Resolver の `task_worktree_path` に `repo_root=<target repo root>` を渡す) | (b) target の親 (`../`): Worker の書き込み許可・他の dir を汚す。(c) crewvia の `.claude/worktrees/_targets/<repo>/…`: git の common dir は target 側なので gc・ロックの根が割れ、Claude が worktree の上位に crewvia の `.claude/` を拾う疑いがある (未実測)。 |
-| worktree が untracked に見えない | **target repo の `$(git rev-parse --git-common-dir)/info/exclude` に `/.claude/worktrees/` を 1 行足す** (pull の helper がロックの中で、無ければ足す。追記だけ・既存の行は触らない・書けなければ worktree を作らず T4 で失敗) | target の `.gitignore` を書き換えるのは tracked ファイルの変更で、まさに B と同じ事故。`info/exclude` は repo の外に出ない (git status に出ない・commit されない)。**これが無いと worktree 自体が B を起こす**。 |
-| base | **`origin/<target repo の既定 branch>`**。既定 branch は (1) `git symbolic-ref --short refs/remotes/origin/HEAD` → (2) 無ければ `git ls-remote --symref origin HEAD` (timeout 付き) → (3) どちらも取れなければ**失敗 (T1。`main` に倒さない)** | 全 repo を `main` と決め打ちするのが今の D17 / D26 の「黙った推測」。mission.yaml の `git:` の `base_branch` / `pr_base` は crewvia 本体の repo の値なので **target の task には使わない** (§17.4)。 |
+| worktree と `.crewvia-env` が untracked に見えない | **target repo の `$(git rev-parse --git-common-dir)/info/exclude` に `/.claude/worktrees/` と `/.crewvia-env` の 2 行を足す** (pull の helper がロックの中で、無ければ足す。追記だけ・既存の行は触らない・書けなければ worktree を作らず T4 で失敗。common dir の `info/exclude` は全 worktree に効く。`.crewvia-env` は worktree の root に書かれ (§17.3)、crewvia 本体では `.gitignore:34` が守っているが target repo には無いので、これが無いと `git add -A` で target の PR に混入する) | target の `.gitignore` を書き換えるのは tracked ファイルの変更で、まさに B と同じ事故。`info/exclude` は repo の外に出ない (git status に出ない・commit されない)。**これが無いと worktree 自体が B を起こす**。 |
+| base | **`origin/<target repo の既定 branch>`**。既定 branch は (1) `git symbolic-ref --short refs/remotes/origin/HEAD` (**ローカルのキャッシュ**。remote 側で既定 branch を rename すると古いままになりうるが、存在しない `origin/<x>` は fetch / `show-ref` で T1 になるので fail-closed は保たれる = 許容。直すのは人が `git remote set-head origin -a`) → (2) 無ければ `git ls-remote --symref origin HEAD` (timeout 付き) → (3) どちらも取れなければ**失敗 (T1。`main` に倒さない)** | 全 repo を `main` と決め打ちするのが今の D17 / D26 の「黙った推測」。mission.yaml の `git:` の `base_branch` / `pr_base` は crewvia 本体の repo の値なので **target の task には使わない** (§17.4)。 |
 | fetch | **する** (`crewvia_wt_git` で target repo に `fetch origin <既定 branch>`。上限付き (§10 の 6)。失敗しても `origin/<既定>` が既にあれば警告して続行、無ければ T1) | remote-tracking が**無い**ときは本体のように local へ倒さず T1 (target は repo ごとに事情が違う。倒す向きは人が選ぶ) |
 | branch 名 | **`lib_git_policy.task_branch` をそのまま使う** (mission の `task_branch_pattern`。既定 `task/{mission}/{task_id}-{task_slug}`) | target 側の流儀に合わせる案は repo ごとの設定が要る。今は不要 (後続) |
-| PR base | **pull が決めた既定 branch を card の `git.pr_base` に記録し、`plan pr-base` はそれを返す** (§17.5) | 毎回 `gh repo view` で取る案は PR 作成のたびに網が要る |
+| PR base | **pull が決めた既定 branch を execution の record の `git.pr_base` に記録し、`plan pr-base` はそれを返す** (§17.5。card ではない) | 毎回 `gh repo view` で取る案は PR 作成のたびに網が要る |
 | 主 checkout が dirty / 既定 branch 以外 | **断らない** (worktree は主 checkout の作業ツリーに触れない)。主 checkout は**一切変えない** (checkout / reset / pull しない) | 主 checkout を ff する案は A の再発 (§17.7) |
 | 戻し方 | §17.12 | |
 
 ### 17.3 pull の形 (plan.sh:4774 と git-helpers.sh)
 
 - `plan.sh:4774` の `if not task_target_dir:` の分岐を外し、target_dir の task も同じ helper を呼ぶ。helper に **repo の引数**を足す: `crewvia_create_worktree <mission> <task> <slug> [<repo_root>]` (省略 = 今の `_crewvia_repo_root`。git-helpers.sh:27-35・:184 は cwd 基準なので、`cwd=REPO_ROOT` で呼ぶ plan.sh:4783 の `subprocess.run` を target の task では `cwd=<target_dir>` にする)。helper 内の `crewvia_wt_git . …` (:141・:215・:231・:236・:266・:275) の `.` は cwd = 対象 repo のまま動く。
+- **helper の target モード**: `crewvia_create_worktree` は第 4 引数 `<repo_root>` があるときだけ target モード (Resolver に `--repo-root` と、観測した `--target-base` を渡す)。省略なら今の本体用の動き (`--target-base` を渡さない = mission の `git:`)。target モードの検査の**順序**: (1) T2 (`git -C <target_dir> rev-parse --show-toplevel` が target_dir と一致・`.git` が dir) → (2) 既定 branch の観測 (T1) → (3) その後で初めて `_crewvia_repo_root` 等の common dir 解決。T2 を `_crewvia_repo_root` より前に置く理由: target_dir が linked worktree だと `dirname(common dir)` で**主 repo に黙って化ける** (git-helpers.sh:27-35)。
 - **`target_dir` が git repo の主 checkout でない** (サブディレクトリ・linked worktree・bare・git でない) ときは、`git rev-parse --show-toplevel` が target_dir と一致しなければ T2 で失敗 (card は needs_director。主 checkout に黙って倒さない = GIT-05 と同じ)。
 - 失敗の分類は既存の W2〜W5・P1・N2・N6・N7 に **T1 (base を決められない)・T2 (target が主 checkout でない)・T3 (target の branch が既に別の worktree で使用中。W5 の細分)・T4 (info/exclude を書けない)** を足す。出口は §1.2 と同じ (`_pull_worktree_failed` → needs_director)。**「null を成功で返す」経路 (N1) は無くなる**。
-- `.crewvia-env` (plan.sh:4798-4807) は target の worktree にも書く。`CREWVIA_MISSION_SLUG` が target_dir の task で未設定だった理由 (worker.md:863 の注) は消えるが、**Worker の手順は変えない** (pull の JSON の `.mission` を使う運用のまま。env を前提にしない)。
+- **helper の出力と plan.sh への受け渡し** (今の stdout は worktree の path 1 行だけ。plan.sh は `subprocess.run` の stdout を path として使う): target モードでは **2 行** (1 行目 = worktree の path、2 行目 = 観測した既定 branch) を出す。本体モードは 1 行のまま (呼び出し元の互換)。plan.sh はその 2 行目を `_pull_git_context` に渡し、**execution の record の `git.pr_base`** に書く (`pr_base` は `IMMUTABLE_FIELDS` の `git` 欄 = lib_execution の record。**card ではない**)。target では `_pull_git_context` が Resolver の `pr_base(policy)` を使わず、この値を使う。2 行目が無い・空・`branch_name_problem` を通らないときは T1。
+- **W2 (既存の worktree の再利用)** は今 fetch・観測より前に return する (git-helpers.sh の W2 分岐)。target モードの W2 は **既定 branch の観測 (1)(2) だけやり直して 2 行目を出す** (fetch はしない・worktree は触らない)。再 pull でも新しい試行の record に `git.pr_base` が入る。観測できなければ T1 (前の試行の record を黙って引き継がない = 古い値を成功で返さない)。
+- `.crewvia-env` (plan.sh:4798-4807) は target の worktree にも書く (§17.2 の `info/exclude` で ignore される)。`CREWVIA_MISSION_SLUG` が target_dir の task で未設定だった理由 (worker.md:863 の注) は消えるが、**Worker の手順は変えない** (pull の JSON の `.mission` を使う運用のまま。env を前提にしない)。
 - `worktree_path` は `lib_git_policy.task_worktree_path` が `repo_root` の外に出ないことを realpath で検査する (今のまま・target repo に対しても効く)。
 - 不変条件の更新: 「`worktree_path` が null になるのは target_dir の task だけ」(§1.7・worker.md:330・hooks/pre-tool-use.sh のコメント) → 「**null になる成功の pull は無い**」。
 
@@ -1083,9 +1086,10 @@ B は 1 本目の実装 PR (§17.11 の PR-1) で先に直す。
 
 今は target_dir の card → `main` (local) (plan.sh:3632。`--diff-ref` も `main`。D17 / D26)。
 
-- pull の `_pull_git_context` (plan.sh:4222) が記録する `git.pr_base` を、target の task では **target の既定 branch** にする (既に `ctx['pr_base']` を書く欄がある)。`plan pr-base` は target_dir の card でも、`git.pr_base` が**読めればそれを返し**、欄が無い (= worktree 無しで走った旧 task) ときだけ `DEFAULT_PR_BASE` (D17 のまま)。欄はあるが壊れている・空は exit 1 (`main` に倒さない)。
-- `--diff-ref`: card に `git.worktree` があれば `origin/<git.pr_base>` (pull が fetch 済みなので「TARGET_DIR に `origin/` があるとは限らない」(D26) は消える)。無ければ今どおり local の `main`。
-- review / QA の「branch を切り替えない」は**変更なし**: review は PR の head を detached の一時 worktree で見る (kai-review.sh:290-293)。target repo の task でもこの一時 worktree は **target repo の common dir** に作る必要がある → kai-review.sh の `git worktree add` の repo を card の `target_dir` から決める (今は cwd 基準か未確認 = PR-2 の最初の作業)。ロックは `crewvia_wt_git` で target repo を指すので、**同じ repo の pull と review は同じロックで直列になる** (§17.8)。
+- 記録先は **execution の record の `git` 欄** (`git.pr_base` / `git.worktree` / `git.branch` / `git.head_at_start`。lib_task_controller.start_execution が試行の開始時に 1 回書く。`IMMUTABLE_FIELDS`)。card には書かない。pull の `_pull_git_context` (plan.sh:4222) が target では §17.3 の helper の 2 行目を `git.pr_base` に入れる。
+- **`plan pr-base` の読み口** (plan.sh:3571 `cmd_pr_base`): `target_dir` の分岐 (plan.sh:3632 の `print(DEFAULT_PR_BASE)`) を次に置き換える。card の `current_execution_id` が指す**今の試行**の record を `lib_execution` の読み口で読む (引数なし = 自分の task・`--mission --task` = 他人の task のどちらも同じ。`--mission --task` は最新の試行 = review の Worker は実装 task の最後の試行の base を見る)。(a) record に `git.pr_base` が**読める** → それを返す。(b) record が無い・`git` 欄が無い (= worktree 無しで走った旧 task) → 今どおり `DEFAULT_PR_BASE` (D17)。(c) record が読めない・`git` 欄はあるが `pr_base` が空・壊れている → **exit 1・stdout 空** (`main` に倒さない)。読み取り専用・ロックなしは変えない。
+- `--diff-ref`: `git.worktree` がある record なら `origin/<git.pr_base>` (pull が fetch 済みなので「TARGET_DIR に `origin/` があるとは限らない」(D26) は消える)。無ければ今どおり local の `main`。
+- review / QA の「branch を切り替えない」は**変更なし**: review は PR の head を detached の一時 worktree で見る (kai-review.sh:290-293)。target repo の task でもこの一時 worktree は **target repo の common dir** に作る必要がある → **kai-review.sh は確定している**: `WORK_DIR="${CREWVIA_REPO_ROOT:-$REPO_ROOT}"` (kai-review.sh:435)・`fetch refs/pull/N/head` (:451)・`worktree add` (:458)・base の fetch (:498) は全部 crewvia 側の repo で、`PR_BASE_BRANCH` は mission の pr-base (:492)。target の PR には **repo も base も合わない** (worktree 化と関係ない既存の穴)。PR-2 で **repo (card の `target_dir` / `pr_repo`) と base (`plan pr-base` = 上の record の値) の両方**を target のものに切り替える。ロックは `crewvia_wt_git` で target repo を指すので、**同じ repo の pull と review は同じロックで直列になる** (§17.8)。
 
 ### 17.6 Worker の手順・TARGET_DIR の記録・hook (worker.md / lib_worker_target / pre-tool-use.sh)
 
@@ -1109,11 +1113,11 @@ B は 1 本目の実装 PR (§17.11 の PR-1) で先に直す。
 
 | 対象 | 今 | 変更 |
 |---|---|---|
-| `worktree_gc.py` (:324・:682・:754 `.claude/worktrees`・:931 `--repo` 既定 `.`・:641-643 `R_IN_USE_TARGET`) | `--repo` の worktree を見る。TARGET_DIR (主 checkout) が worktree の**中**なら使用中 (`_within(target, wt_real)`)。target の主 checkout は worktree の外なので影響しない | `--repo <target repo>` を渡せば**そのまま動く**。mission が active かの判定 (`load_active_missions`) は crewvia の queue を見るので target repo でも同じ。**変更は「どの repo を見るか」を運用に載せること**だけ (worker.md・knowledge/worktree-gc.md に追記。自動化は後続) |
+| `worktree_gc.py` (:324・:682・:754 `.claude/worktrees`・:931 `--repo` 既定 `.`・:641-643 `R_IN_USE_TARGET`) | `--repo` の worktree を見る。TARGET_DIR (主 checkout) が worktree の**中**なら使用中 (`_within(target, wt_real)`)。target の主 checkout は worktree の外なので影響しない | `--repo <target repo>` だけでは動かない: queue が `<target>/queue` になり (:950)、state.yaml が無いので全部 keep (安全側だが何も片付かない)。**`--repo <target repo> --queue "$CREWVIA_QUEUE"` (または同じ env) を併記**すれば、mission が active かの判定 (`load_active_missions`) が crewvia の queue を見る。**変更は「どの repo を見るか」を運用に載せること**だけ (worker.md・knowledge/worktree-gc.md に追記。自動化は後続) |
 | `lib_retirement.py` + `lib_checkpoint.py:855` (record の `git.worktree` を読む) | 本体の task の worktree を checkpoint する | target の task も `git.worktree` が記録されるので**そのまま対象になる** (変更なし。秘密の除外・redaction も同じ)。target repo の作業内容が `registry/checkpoints/` (gitignored・0700) に残る点を worker.md に書く |
 | `crewvia_wt_git` (`lib_worktree_lock.sh`) | `<git common dir>/crewvia-worktree.lock`。repo 単位 | **変更なし**。target repo の common dir に別のロックができる (本体とは別 repo なので干渉しない)。書けなければ exit 99 → W5 |
 | `plan.sh done` の worktree の後始末 | worktree は残す (GC に任せる) | 変更なし |
-| target repo の `.claude/worktrees/` が untracked に見える | — | `info/exclude` で見えない (§17.2)。PR-2 の QA に「pw-elni の隔離 clone で worktree ができた後も `git status --porcelain` が空」を必須項目にする |
+| target repo の `.claude/worktrees/` が untracked に見える | — | `info/exclude` で見えない (§17.2)。PR-2 の QA に必須項目 2 つ: 「pw-elni の隔離 clone で pull した後、**主 checkout と worktree の両方**で `git status --porcelain` が空」(worktree 側は `.crewvia-env` が出ないことの確認) |
 
 ### 17.9 Worker の**起動**が target repo に書くもの (事故 B)
 
@@ -1134,7 +1138,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 - **trust (lib_trust.py)**: trust は起動時の cwd (主 checkout) で検査済み。worktree の dir が未信頼として対話ダイアログを出すかは**未確認** (`~/.claude.json` は project 単位)。PR-1 の最初の実測項目。止まるなら、worktree は信頼済みの親の配下に置く / 起動 cwd を変えない、のどちらかを選び直す (§17.2 の置き場所の再検討)。
 
 **既に残った `.claude/` の扱い**:
-1. 検出: `scripts/cleanup-target-dir.sh <TARGET_DIR>` (引数なし = 全名前) に `--list` (dry-run・既定) を足し、(a) `.claude/crewvia-worker-*.json` (b) `.claude/settings.local.json` で **`systemPrompt` だけを持つもの** (他のキーがあれば**触らない**・`systemPrompt` が crewvia のプロンプトの先頭固定文で始まるか確かめる) を列挙する。
+1. 検出: `scripts/cleanup-target-dir.sh <TARGET_DIR>` に `--list` (dry-run・**既定**) を足す。**これは既存の使い方の挙動変更**: 今は `<TARGET_DIR> [<名前>]` が即削除 (scripts/cleanup-target-dir.sh:10-13)。PR-1 の作業に、このスクリプトのヘッダ・`knowledge/` と worker.md の呼び出し例・呼び出し元の洗い出し (`grep -rn cleanup-target-dir`) と、削除したいときは `--apply` を付ける旨の更新を入れる。列挙の対象:(a) `.claude/crewvia-worker-*.json` (b) `.claude/settings.local.json` で **`systemPrompt` だけを持つもの** (他のキーがあれば**触らない**・`systemPrompt` が crewvia のプロンプトの先頭固定文で始まるか確かめる) を列挙する。
 2. 削除は `--apply` の明示 + その repo に生きた Worker が居ない (`registry/workers/*/target_dir.json` が指す + プロセスの cwd) ときだけ。(b) は tracked でないこと (`git ls-files --error-unmatch` が失敗) も確かめ、空になった `.claude/` は `rmdir` (空でなければ残す)。**他 repo への書き込みなので Director がユーザーの了承を得て実行する** (Worker が勝手に実行しない)。
 3. pw-elni の今の残り: Director が `cleanup-target-dir.sh /home/tkadmin/workspace/pw-elni --list` で確認してから、了承の後に `--apply` (PR-1 の merge 前は手で同じ 2 種類だけを消す)。pw-elni 側の `daily.sh` を未追跡の `.claude/` で止めないようにする修正は **pw-elni の task** (crewvia の範囲外。別 card)。
 4. 再発防止: PR-1 の QA に「target repo の隔離 clone で `start.sh worker` を起動 → `git status --porcelain` が空」を必須項目に入れる。
@@ -1144,7 +1148,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | 項目 | 変える場所 (今) | 構造ガード |
 |---|---|---|
 | 置き場所・base・branch | git-helpers.sh:173-243 (repo 引数・既定 branch の観測・info/exclude)・plan.sh:4774・:4783 (`cwd`)・lib_git_policy.py (`--target-base`) | `test_git_decisions_go_through_policy.py` の allowlist を更新。`ALLOWED_CALLERS` は不変 |
-| PR base・diff ref | plan.sh:3632 (`git.pr_base` を読む)・plan.sh:4222 (target の既定を記録) | 「card の記録が無ければ `main`」の 1 か所に (§11 の D17 / D26 を書き換え) |
+| PR base・diff ref | plan.sh:3632 (今の試行の record の `git.pr_base` を読む。§17.5 の (a)(b)(c))・plan.sh:4222 (helper の 2 行目を record に記録)・kai-review.sh:435-498 (repo と base を target に) | 「record に記録が無ければ `main`」の 1 か所に (§11 の D17 / D26 を書き換え) |
 | 失敗の分類 | plan.sh `_pull_worktree_failed` (T1〜T4) | worker.md の exit code 表・§1.1 の経路表 |
 | Worker の手順 | worker.md (§17.6) | 文書側の構造ガード (agents の fenced code block の `main` 検査) |
 | hook | pre-tool-use.sh:252- の隣 (target 版) | 既存の編集ガードのテストを複製 (`TARGET_DIR` あり・主 checkout 配下を拒否・worktree 配下は許可・cwd 無視) |
@@ -1156,14 +1160,14 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | PR | 中身 | 理由 |
 |---|---|---|
 | PR-1 | **起動が target に書かない** (§17.9: S1〜S3 を registry へ・cleanup-target-dir.sh の `--list` / `--apply`・実測 2 件 (`systemPrompt` の経路・worktree の trust)) | 事故 B を**先に**止める。worktree 化と独立で戻しが小さい。cron が毎朝止まる実害なので先に出す |
-| PR-2 | **target の task に worktree** (§17.3〜§17.5・§17.7・§17.8: helper の repo 引数・info/exclude・Resolver の `--target-base`・pr-base・diff ref・kai-review の repo・worker.md・T1〜T4・テスト)。cutover | 1 つの不変条件 (「null の成功は無い」) を 1 PR で変える。分けると「worktree は作るが pr-base は main」の中間状態ができ、PR を `main` に出す事故になる |
+| PR-2 | **target の task に worktree** (§17.3〜§17.5・§17.7・§17.8: helper の repo 引数と 2 行出力・W2 での既定 branch の再観測・info/exclude (2 行)・Resolver の `--target-base`・pr-base・diff ref・kai-review の repo・worker.md・T1〜T4・テスト)。cutover | 1 つの不変条件 (「null の成功は無い」) を 1 PR で変える。分けると「worktree は作るが pr-base は main」の中間状態ができ、PR を `main` に出す事故になる |
 | PR-3 | **主 checkout を守る hook** (§17.6 の target 版の編集ガード・`lib_main_repo_git_guard.py` の anchor 追加) | 最終防波堤。PR-2 の後に独立して入る (誤爆の評価が要る) |
 
 順序は PR-1 → PR-2 → PR-3。PR-2 は PR-1 を前提にする (起動が書き続ける間は、worktree を作っても主 checkout が起動のたびに dirty のまま)。
 
 ### 17.12 戻し方・cutover の注意
 
-- PR-2 の revert → `scripts/sync-main-checkout.sh`。card の `git.pr_base` に target の既定 branch が残っても、旧コードは target の task に `main` を返し (その欄を読まない)、worktree は残るだけ (gc の対象)。**revert 前に worktree で作業中の target の Worker は先に完了させる** (旧コードの Worker 手順は TARGET_DIR を cwd にする)。`info/exclude` の 1 行は残してよい。
+- PR-2 の revert → `scripts/sync-main-checkout.sh`。record の `git.pr_base` に target の既定 branch が残っても、旧コードは target の task に `main` を返し (その欄を読まない)、worktree は残るだけ (gc の対象)。**revert 前に worktree で作業中の target の Worker は先に完了させる** (旧コードの Worker 手順は TARGET_DIR を cwd にする)。`info/exclude` の 2 行 (`/.claude/worktrees/` と `/.crewvia-env`) は残してよい。
 - PR-1 の revert: 旧版が S2 / S3 を target に書き直す。registry 側の `claude-settings.json` は残ってよい。
 - **Worker の入れ替え**: 起動済みの Worker は旧版の worker.md を持つ。PR-2 の merge 後に target の task を pull した旧 Worker は `worktree_path` が非 null で返るのに旧手順で TARGET_DIR を使う。cutover は「target の task が走っていない時」に行い、merge 後に target 用の Worker を**起動し直す**。
 

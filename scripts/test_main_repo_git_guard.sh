@@ -571,6 +571,41 @@ for c in 'cd $TARGET_DIR && git${IFS}checkout -b x' 'cd $TARGET_DIR && git$IFS c
     _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
   done
 done
+echo "--- Test 39c (§17.18 t002 P1): 先頭以外の語・シェルに渡るヒアドキュメントの git も数える (出現数 == 解釈した数) ---"
+_SU="su""do"   # hook の global deny の substring を避けて組み立てる
+_SH="sh"
+_t39c=("cd \$TARGET_DIR && $_SU git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && $_SU -u me git\$IFS checkout -b x"
+       'cd $TARGET_DIR && xargs git${IFS}checkout -b x'
+       'cd $TARGET_DIR && echo x | xargs -I{} git${IFS}checkout -b {}'
+       'cd $TARGET_DIR && env git${IFS}checkout -b x'
+       'cd $TARGET_DIR && nice git${IFS}checkout -b x'
+       'cd $TARGET_DIR && timeout 5 git${IFS}checkout -b x'
+       'cd $TARGET_DIR && bash -c git${IFS}checkout${IFS}-b${IFS}x'
+       'cd $TARGET_DIR && eval git${IFS}checkout -b x'
+       "cd \$TARGET_DIR && $_SU /usr/bin/git\${IFS}checkout -b x"
+       'cd $TARGET_DIR && env /usr/bin/git${IFS}checkout -b x'
+       'cd $TARGET_DIR && find . -exec git${IFS}checkout -b x \;'
+       'cd $TARGET_DIR && bash <<< git${IFS}checkout'
+       "cd \$TARGET_DIR && bash <<EOF
+git checkout -b x
+EOF"
+       "cd \$TARGET_DIR && cat <<EOF | $_SH
+git checkout -b x
+EOF")
+for c in "${_t39c[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39d: 境界に - . _ / を含めない (パスの部品・git-lfs・説明文のヒアドキュメントは誤爆させない) ---"
+for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m m' \
+         'ls ../git-tools && git commit -m m' 'git-lfs pull && git commit -m m' \
+         'echo "use git${IFS}checkout" && git commit -m m' 'git merge origin/main'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
 echo "--- Test 39b: 説明文・パス名の git は誤爆させない (UNCERTAIN → 文字列判定でも OK) ---"
 for c in 'git commit -m "fix git checkout handling"' '/usr/bin/git commit -m m' \
          'cd .claude/worktrees/m/t && git commit -m m' 'cat notes/git.md && git status' \

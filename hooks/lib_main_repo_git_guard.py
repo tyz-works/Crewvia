@@ -104,6 +104,8 @@ t001 (§17.17): `--cwd <abs>` (stdin 形のみ) を渡すと、コマンドを�
 --git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で .claude/worktrees/ の外なら
 DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上書き)。解決できないとき (知らない変数・
 コマンド置換・.cwd 無し・git が先頭の語でない。`/usr/bin/git` のような basename が git の語は git として数える) は従来の文字列判定の答え。
+§17.18: 評価器の OK が文字列判定を上書きするのは、引用符の外の git の出現数 (境界に - . _ / を含めない) が評価器の
+解釈した git の呼び出しの数と一致するときだけ (語の位置は問わない。シェルに渡るヒアドキュメントの本文も数える)。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -245,10 +247,12 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
 # コマンド置換のときは今までと変わらない)。
 #
 # §17.18 (20261209-git-guard-cwd-ifs): この評価器が OK で文字列判定の DENY を上書きしてよいのは、
-# コマンド中のすべての git の呼び出しを解釈できたときだけ。先頭の語が git と数えられないのに、
-# 引用符の外に裸の `git` を含む (`git${IFS}checkout`・`{git,checkout}`・`${G:-git}`・
-# `git$'\x20'checkout`・`git$(echo)`) なら UNCERTAIN (= 文字列判定に任せる)。引用符の中身
-# (説明文) とパス名の中の git (先頭の語でない) は数えないので、誤爆は増えない。
+# コマンド中のすべての git の呼び出しを解釈できたときだけ。判定は数の一致: 引用符の外に git の語として
+# 現れた数 (`_GIT_TOKEN_RE`。境界に - . _ / を含めない) == 評価器が解釈した git の呼び出しの数。
+# 語の位置は問わない (`sudo git${IFS}checkout`・`xargs git${IFS}…`・`bash -c git${IFS}…` の先頭以外の語も数える)。
+# シェルに渡りうるヒアドキュメント (`bash <<EOF` / `… | sh`) は本文も数える。一致しなければ UNCERTAIN
+# (= 文字列判定に任せる)。引用符の中身 (説明文)・パスの部品 (`t001-git-foo`・`notes/git.md`)・`git-lfs`
+# は数えないので、#468 より誤爆は増えない。
 # ---------------------------------------------------------------------------
 _DESTRUCTIVE_SUBCOMMANDS = frozenset(
     {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash"})
@@ -275,6 +279,7 @@ class _Parsed:
     def __init__(self):
         self.tokens = []
         self.ok = True  # False = 引用符の未閉じ等で解釈しきれない
+        self.heredoc_bodies = []  # 読み飛ばしたヒアドキュメントの本文 (§17.18: シェルに渡る形では git を数える)
 
 
 def _expand(text, known, quoted_single=False):
@@ -338,12 +343,15 @@ def _tokenize(command, known):
             end_seg(); i += 1
             while pending_heredocs:  # ヒアドキュメントの本文は読み飛ばす
                 delim, strip_tabs = pending_heredocs.pop(0)
+                body = []
                 while i < n:
                     j = command.find('\n', i)
                     line = command[i:] if j < 0 else command[i:j]
                     i = n if j < 0 else j + 1
                     if (line.lstrip('\t') if strip_tabs else line) == delim:
                         break
+                    body.append(line)
+                parsed.heredoc_bodies.append('\n'.join(body))
         elif ch == '\\':
             if i + 1 < n:
                 if command[i + 1] != '\n':
@@ -425,7 +433,11 @@ def _tokenize(command, known):
             end_seg(); parsed.tokens.append(('push',)); i += 1
         elif ch == ')':
             end_seg(); parsed.tokens.append(('pop',)); i += 1
-        elif ch == '<' and command[i:i + 2] == '<<' and command[i:i + 3] != '<<<':
+        elif command.startswith('<<<', i):
+            # here-string。`<<<` を 1 つの語として進める (2 文字目から `<<` を heredoc と読み、続く語を
+            # 区切り語として飲み込まない。§17.18: `bash <<< git${IFS}checkout` の git を数える)
+            end_word(); i += 3
+        elif ch == '<' and command[i:i + 2] == '<<':
             j = i + 2
             strip_tabs = command[j:j + 1] == '-'
             if strip_tabs:
@@ -522,6 +534,22 @@ def _is_git_word(word):
     return word == 'git' or ('/' in word and os.path.basename(word) == 'git')
 
 
+# §17.18: 「git の語として現れた」の数え方。境界に - . _ / (と英数字) を含めない:
+# `-git-` (パスの部品の t001-git-foo)・`git-lfs`・`notes/git.md`・`.git`・`git/` は数えない。
+# 左の `/` だけは境界に含める (`/usr/bin/git${IFS}checkout` を数える)。左の `-` は直前が英数字・`.` のとき
+# だけ名前の続きとみなす (`${G:-git}` の `:-git` は数える。`my-git` は数えない)。
+_GIT_TOKEN_RE = re.compile(r'(?<![\w.])(?<![\w.]-)git(?![\w.\-/])')
+# ヒアドキュメントの本文がシェルに渡りうる形 (この語がコマンド中のどこかにある) では、本文の git も数える
+# (`bash <<EOF` / `cat <<EOF | sh`)。それ以外 (plan.sh の Result 等) の本文は説明文なので数えない。
+_SHELL_LIKE = frozenset(
+    {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox", "eval", "source", ".",
+     "xargs", "env", "sudo", "doas", "su", "ssh", "script", "exec", "parallel"})
+
+
+def _count_git_tokens(text):
+    return len(_GIT_TOKEN_RE.findall(text))
+
+
 def _is_destructive(sub, rest):
     if sub in _DESTRUCTIVE_SUBCOMMANDS:
         return True
@@ -551,7 +579,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
     handled_git = 0
     all_git = 0
     uncertain = False
-    stray_git = False
+    bare_parts = []    # 引用符の外に書かれた部分 (§17.18 の git の出現数を数える対象)
+    shell_like = False
     for tok in parsed.tokens:
         if tok[0] == 'push':
             stack.append(cur); continue
@@ -561,6 +590,10 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         words = tok[1]
         # `/usr/bin/git` のようにパスで書いた git も git として数える (先頭の語の basename)。
         all_git += sum(1 for w, _ in words if _is_git_word(w))
+        for w, _ in words:
+            bare_parts.append(getattr(w, 'bare', ''))
+            if os.path.basename(w) in _SHELL_LIKE:
+                shell_like = True
         k = 0
         while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
             k += 1
@@ -568,10 +601,6 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             continue
         head = words[k][0]
         args = words[k + 1:]
-        # 先頭の語が git として数えられないのに、引用符の外に裸の `git` を含む (`git${IFS}checkout`・
-        # `{git,checkout}`・`git$'\x20'checkout` 等) = 評価器が解釈できていない git。OK を確定させない (§17.18)。
-        if not _is_git_word(head) and re.search(r'\bgit\b', getattr(words[k][0], 'bare', '')):
-            stray_git = True
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -590,7 +619,16 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 uncertain = True
             elif _in_main_checkout(eff, anchors):
                 return DENY_
-    if uncertain or stray_git or handled_git != all_git:
+    if uncertain or handled_git != all_git:
+        return UNCERTAIN_
+    # §17.18 の不変条件: OK で文字列判定の DENY を上書きしてよいのは、コマンド中の git の出現数 (引用符の外。
+    # 境界は _GIT_TOKEN_RE) が、評価器が解釈した git の呼び出しの数と一致するときだけ。一致しなければ評価器の
+    # 知らない git (`git${IFS}checkout`・`sudo git${IFS}…`・`xargs git${IFS}…`・`{git,checkout}`・`${G:-git}`・
+    # シェルに渡るヒアドキュメントの中の git) があるので UNCERTAIN (= 文字列判定に任せる)。語の位置は問わない。
+    seen = _count_git_tokens(' '.join(bare_parts))
+    if shell_like:
+        seen += sum(_count_git_tokens(b) for b in parsed.heredoc_bodies)
+    if seen != handled_git:
         return UNCERTAIN_
     return OK_
 

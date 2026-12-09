@@ -178,12 +178,17 @@ def mask_quotes(command: str) -> str:
     return ''.join(out)
 
 
-def has_main_repo_reference(command: str, repo_abs: str) -> bool:
+def has_main_repo_reference(command: str, repo_abs: str, target_dir: str = "") -> bool:
     ref_patterns = [
         re.escape(repo_abs),
         r'\$\{?CREWVIA_REPO_ROOT\}?',
         r'\$\{?CREWVIA_REPO\}?',
     ]
+    if target_dir:
+        # PR-3 (knowledge/git-policy.md §17.6): target_dir の task の Worker は主 checkout (TARGET_DIR) で
+        # git を動かしてはいけない (作業は target の .claude/worktrees/ の worktree)。anchor に足す。
+        # 絶対パスは後ろが名前の続き (`/repo` に対する `/repo-other`) でないときだけ参照とみなす (誤爆防止)
+        ref_patterns += [re.escape(target_dir.rstrip('/')) + r'(?![\w.\-])', r'\$\{?TARGET_DIR\}?']
     ref_re = re.compile('(?:' + '|'.join(ref_patterns) + ')')
     for m in ref_re.finditer(command):
         tail = command[m.end():]
@@ -217,7 +222,7 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
     return False
 
 
-def decide(command: str, repo_abs: str) -> str:
+def decide(command: str, repo_abs: str, target_dir: str = "") -> str:
     if _has_command_substitution_outside_single_quotes(command):
         # クォート外 (またはダブルクォート内) のコマンド置換はクォートマスクを
         # 素通りして実際にシェルへ渡されるため、見逃しを避けて元の文字列で判定する
@@ -225,7 +230,7 @@ def decide(command: str, repo_abs: str) -> str:
     else:
         check_cmd = mask_quotes(command)
 
-    if not has_main_repo_reference(check_cmd, repo_abs):
+    if not has_main_repo_reference(check_cmd, repo_abs, target_dir):
         return "OK"
     if DESTRUCTIVE_VERB_RE.search(check_cmd):
         return "DENY"
@@ -235,6 +240,14 @@ def decide(command: str, repo_abs: str) -> str:
 def main() -> int:
     # 2 引数 (repo_abs) + stdin = command を stdin から読む (hook 用。argv は 128KB で E2BIG)。
     # 3 引数 (command repo_abs) は互換のため残す。
+    target_dir = ""
+    if "--target-dir" in sys.argv:
+        # `--target-dir <abs>` (stdin 形のときだけ。hook が target の Worker に付ける)。値が無ければ拒否側に倒す
+        i = sys.argv.index("--target-dir")
+        if i + 1 >= len(sys.argv):
+            return 2
+        target_dir = sys.argv[i + 1]
+        del sys.argv[i:i + 2]
     if len(sys.argv) == 2:
         command = sys.stdin.read()
         if command.endswith("\n"):  # here-string が足す 1 個の改行
@@ -244,7 +257,7 @@ def main() -> int:
         print("OK")
         return 0
     command, repo_abs = sys.argv[1], sys.argv[2]
-    print(decide(command, repo_abs))
+    print(decide(command, repo_abs, target_dir))
     return 0
 
 

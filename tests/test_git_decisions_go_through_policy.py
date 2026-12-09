@@ -73,7 +73,8 @@ ALLOWED: dict[tuple[str, str], tuple[int, str]] = {
     ("scripts/lib_daemon_watch.py", "changed_files_vs"): (1, R_MAIN_CHECKOUT + " (`ref=\"origin/main\"` の既定値)"),
     ("scripts/dispatcher.sh", "build_msg"): (1, R_MAIN_CHECKOUT + " (drift の通知文)"),
     ("scripts/sync-main-checkout.sh", "<top>"): (6, R_MAIN_CHECKOUT + " (ff 本体と報告)"),
-    ("hooks/pre-tool-use.sh", "<top>"): (1, R_HOOK_ROOT + " (編集ガードの case パターン)"),
+    ("hooks/pre-tool-use.sh", "<top>"): (2, R_HOOK_ROOT + " (編集ガードの case パターン ×1・target の編集ガード = target の主 checkout を守る "
+                                              "ための worktree の除外 ×1。target の worktree_root も Resolver が既定値に固定 = §17.2・§17.6 / PR-3)"),
     ("hooks/lib_main_repo_git_guard.py", "has_main_repo_reference"): (1, R_HOOK_ROOT + " (git ガードの除外)"),
     ("hooks/lib_research_guard.py", "own_worktree_file"): (1, R_HOOK_ROOT + " (research の Bash が信頼する plan.sh / .crewvia-env = "
                                                             "自分の worktree の scripts/plan.sh と .crewvia-env。hooks/ は scripts/ を "

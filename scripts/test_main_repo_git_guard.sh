@@ -412,6 +412,73 @@ STDOUT=$(_run_hook "$(_bash_payload "git diff -C ${FAKE_REPO} && git commit -m w
   "${_worker_env[@]}"); EXIT=$?
 _assert_not_blocked "regression-19b: git diff -C <main repo> (copy-detect) + unrelated worktree commit" "$EXIT" "$STDOUT"
 
+
+# ---------------------------------------------------------------------------
+# Test 20+ (PR-3 / §17.6): target_dir の Worker は target の主 checkout (TARGET_DIR) に対する
+# 破壊的 git を拒否される。target の worktree (.claude/worktrees/) での通常作業は誤爆しない。
+# ---------------------------------------------------------------------------
+FAKE_TARGET="$TMPDIR_TEST/target-repo"
+FAKE_TARGET_WT="$FAKE_TARGET/.claude/worktrees/test-mission/t001-slug"
+mkdir -p "$FAKE_TARGET/.git" "$FAKE_TARGET_WT" "$TMPDIR_TEST/target-repo-other"
+_target_env=(TARGET_DIR="$FAKE_TARGET" "${_worker_env[@]}")
+
+echo ""
+echo "--- Test 20: target の Worker が cd <TARGET_DIR> && git checkout -b → deny ---"
+STDOUT=$(_run_hook "$(_bash_payload "cd ${FAKE_TARGET} && git checkout -b feat/x")" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "target: cd <abs target> && git checkout -b" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 21: \$TARGET_DIR / \${TARGET_DIR} / git -C 形 → deny ---"
+STDOUT=$(_run_hook "$(_bash_payload 'cd $TARGET_DIR && git switch main')" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "target: cd \$TARGET_DIR && git switch" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_bash_payload 'git -C ${TARGET_DIR} commit -am wip')" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "target: git -C \${TARGET_DIR} commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_bash_payload "git -C ${FAKE_TARGET} reset --hard origin/main")" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "target: git -C <abs target> reset" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 22: target の worktree への cd / git -C (正当な作業) → not blocked (最重要) ---"
+STDOUT=$(_run_hook "$(_bash_payload "cd ${FAKE_TARGET_WT} && git checkout -b task/x && git commit -m wip")" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: cd <target worktree> && git checkout/commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_bash_payload 'git -C $TARGET_DIR/.claude/worktrees/test-mission/t001-slug commit -m wip')" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: git -C \$TARGET_DIR/.claude/worktrees/... commit" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 23: target の主 checkout への読み取り系 git・fetch・worktree 内の通常 git → not blocked ---"
+STDOUT=$(_run_hook "$(_bash_payload 'cd $TARGET_DIR && git status && git log -3 && git fetch origin')" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: read-only git / fetch on target main checkout" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_bash_payload 'git checkout -b task/my-fix && git add -A && git commit -m wip')" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: plain git in own worktree (no target ref)" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 24: 名前が target の続きの別 dir (target-repo-other) → not blocked ---"
+STDOUT=$(_run_hook "$(_bash_payload "cd ${TMPDIR_TEST}/target-repo-other && git checkout -b x")" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: sibling dir sharing the name prefix" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 25: target に .git ディレクトリが無い (主 checkout と確認できない) → ガードは効かない側 ---"
+STDOUT=$(_run_hook "$(_bash_payload 'cd $TARGET_DIR && git checkout -b x')" \
+  TARGET_DIR="$TMPDIR_TEST/no-such-target" "${_worker_env[@]}"); EXIT=$?
+_assert_not_blocked "target without .git dir" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 26: target の Worker が引用された説明文に target の操作を書いた plan.sh done → not blocked ---"
+STDOUT=$(_run_hook "$(_bash_payload '$CREWVIA_REPO_ROOT/scripts/plan.sh done t001 "cd $TARGET_DIR && git checkout -b x は禁止" --mission test-mission')" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "target: quoted description" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 27: Director は target の主 checkout を操作しても not blocked ---"
+STDOUT=$(_run_hook "$(_bash_payload "cd ${FAKE_TARGET} && git checkout main")" \
+  AGENT_NAME=SomeDirector TARGET_DIR="$FAKE_TARGET"); EXIT=$?
+_assert_not_blocked "Director on target main checkout" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 28: 引数形 (command repo_abs) は --target-dir 無しで従来どおり・--target-dir に値が無ければ rc!=0 ---"
+OUT=$(python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "cd ${FAKE_TARGET} && git checkout -b x" "$FAKE_REPO")
+[[ "$OUT" == "OK" ]] && pass "legacy argv form unaffected" || fail "legacy argv form: $OUT"
+python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "$FAKE_REPO" --target-dir <<<"x" >/dev/null 2>&1
+[[ $? -ne 0 ]] && pass "--target-dir without value fails (hook fails closed)" || fail "--target-dir without value should fail"
+
 echo ""
 echo "================================"
 echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"

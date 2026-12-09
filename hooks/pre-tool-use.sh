@@ -217,7 +217,7 @@ fi
 #   前提は変わらない。
 # 対象外 (誤爆防止。いずれかに該当すれば即スキップ):
 #   - Director (この関数より前の role チェックで既に exit 済み)
-#   - TARGET_DIR モードの Worker (worktree を持たない。上記条件で自動的に除外)
+#   - TARGET_DIR 設定済みの Worker (この crewvia 本体用のガードは対象外。target の主 checkout は下の target 版ガード = PR-3 が見る)
 #   - TASK_ID 未解決のセッション (対話デバッグ等。上記条件で自動的に除外)
 #   - anchor の .git がディレクトリでない場合 (下記 t014 の注記参照)
 #   - queue/ registry/ 配下 (plan.sh 等が書く共有領域。正当な経路)
@@ -281,6 +281,41 @@ if { [ "$TOOL_NAME" = "Edit" ] || [ "$TOOL_NAME" = "Write" ] || [ "$TOOL_NAME" =
   fi
 fi
 
+# --- Target checkout scope guard (PR-3 / knowledge/git-policy.md §17.6): target_dir の task の Worker が
+#     target repo の主 checkout (TARGET_DIR) を直接編集するのを防ぐ (事故 A の最終防波堤) ---
+# 対象: TARGET_DIR が設定済み ∧ TASK_ID 解決済みの Worker の Edit/Write/MultiEdit/NotebookEdit。
+#   対象パスが TARGET_DIR 配下で、TARGET_DIR/.claude/worktrees/ の外なら deny。
+# 対象外 (誤爆防止): Director (role チェックで既に exit 済み)・TASK_ID 未解決・TARGET_DIR が / や空・
+#   TARGET_DIR に .git ディレクトリが無い (主 checkout と確認できない = 効かない側に倒す。t014 と同じ判断)・
+#   TARGET_DIR の外 (crewvia 本体の queue/ 等、他の正当な書き込み先)・自分や他 Worker の worktree
+#   (TARGET_DIR/.claude/worktrees/ 配下)。
+# cwd は見ない (パスだけで判定。既存の worktree 版と同じ)。
+if { [ "$TOOL_NAME" = "Edit" ] || [ "$TOOL_NAME" = "Write" ] || [ "$TOOL_NAME" = "MultiEdit" ] || [ "$TOOL_NAME" = "NotebookEdit" ]; } \
+   && { [ -n "${TASK_ID:-}" ] || [ -n "${CREWVIA_TASK_ID:-}" ]; } && [ -n "${TARGET_DIR:-}" ]; then
+  _TG_PATH="${FILE_PATH:-${NOTEBOOK_PATH:-}}"
+  _TG_ROOT="$(realpath -m "$TARGET_DIR" 2>/dev/null || echo "$TARGET_DIR")"
+  if [ -n "$_TG_PATH" ] && [ "$_TG_ROOT" != "/" ] && [ -d "${_TG_ROOT}/.git" ]; then
+    case "$_TG_PATH" in
+      /*) _TG_ABS="$_TG_PATH" ;;
+      *)  _TG_ABS="$(pwd)/$_TG_PATH" ;;
+    esac
+    _TG_REAL="$(realpath -m "$_TG_ABS" 2>/dev/null || echo "$_TG_ABS")"
+    case "$_TG_REAL" in
+      "${_TG_ROOT}"/.claude/worktrees/*)
+        : # 自分の worktree (または他 Worker の worktree) — 対象外
+        ;;
+      "${_TG_ROOT}"/*)
+        echo "[pre-tool-use] 🚫 target main checkout direct edit blocked: ${_TG_REAL}" >&2
+        emit_decision "deny" "target_dir の Worker が target repo の主 checkout (${TARGET_DIR}) を直接編集しようとしました。plan.sh pull が返した worktree_path 内のパスを使ってください (cwd: $(pwd))。"
+        exit 0
+        ;;
+      *)
+        : # TARGET_DIR の外 — 対象外
+        ;;
+    esac
+  fi
+fi
+
 # --- Main repo Bash git guard: worktree Worker が Bash 経由で主リポジトリに対して
 #     破壊的 git 操作を行うのを防ぐ (t001, mission 20260908-main-repo-protection) ---
 # 背景: 2026-09-08、docs Worker (worktree モードで作業中) が
@@ -318,7 +353,7 @@ fi
 #
 # 対象外 (誤爆防止。いずれかに該当すれば即スキップ):
 #   - Director (この関数より前の role チェックで既に exit 済み)
-#   - TARGET_DIR モードの Worker (worktree を持たない)
+#   - TARGET_DIR 設定済みの Worker は crewvia 本体ではなく target の主 checkout を anchor にして判定する (PR-3 / §17.6。下の分岐)
 #   - TASK_ID 未解決のセッション (対話デバッグ等)
 #   - anchor ($CREWVIA_REPO) の .git がディレクトリでない場合 (t014 と同じ理由:
 #     fallback が worktree に化けていた場合にガードを安全に無効化する。誤爆で
@@ -330,17 +365,32 @@ fi
 # 変わらない): 文字列マッチなので、変数に一度代入してから使う形
 # (`R=$CREWVIA_REPO_ROOT; cd $R && git ...`) や相対パスでの到達
 # (`cd ../../.. && git checkout ...`) は検出できない。
+# PR-3 (§17.6): TARGET_DIR が設定済みの Worker は anchor に target の主 checkout を足して同じ判定にかける
+# (`cd $TARGET_DIR && git checkout -b ...` 等を拒否。TARGET_DIR/.claude/worktrees/ への参照は対象外)。
+# target に .git ディレクトリが無い・/ のときは target を足さず、従来どおり crewvia 本体の anchor だけ
+# (TARGET_DIR 設定済みで target を足せないときは crewvia 本体の検査もしない = 従来の「TARGET_DIR モードは対象外」)。
 if [ "$TOOL_NAME" = "Bash" ] && [ -n "$COMMAND" ] \
-   && { [ -n "${TASK_ID:-}" ] || [ -n "${CREWVIA_TASK_ID:-}" ]; } && [ -z "${TARGET_DIR:-}" ]; then
+   && { [ -n "${TASK_ID:-}" ] || [ -n "${CREWVIA_TASK_ID:-}" ]; }; then
   _MRG_REPO_REAL="$(realpath -m "$_CREWVIA_REPO" 2>/dev/null || echo "$_CREWVIA_REPO")"
-  if [ -d "${_MRG_REPO_REAL}/.git" ]; then
+  _MRG_TARGET_ARGS=()
+  _MRG_ENABLED=false
+  if [ -z "${TARGET_DIR:-}" ]; then
+    [ -d "${_MRG_REPO_REAL}/.git" ] && _MRG_ENABLED=true
+  else
+    _MRG_TARGET_REAL="$(realpath -m "$TARGET_DIR" 2>/dev/null || echo "$TARGET_DIR")"
+    if [ "$_MRG_TARGET_REAL" != "/" ] && [ -d "${_MRG_TARGET_REAL}/.git" ]; then
+      _MRG_TARGET_ARGS=(--target-dir "$_MRG_TARGET_REAL")
+      _MRG_ENABLED=true
+    fi
+  fi
+  if $_MRG_ENABLED; then
     _MRG_GUARD_PY="${_CREWVIA_REPO}/hooks/lib_main_repo_git_guard.py"
     if [ -f "$_MRG_GUARD_PY" ]; then
       # command は stdin で渡す (argv は 128KB で E2BIG → 判定が走らず通る穴だった)。
       # 起動失敗・想定外の出力は許可でなく拒否に倒す (fail-closed)。
       _JERR="$(mktemp)"
       _MRG_RC=0
-      _MRG_RESULT="$(python3 "$_MRG_GUARD_PY" "$_MRG_REPO_REAL" <<<"$COMMAND" 2>"$_JERR")" || _MRG_RC=$?
+      _MRG_RESULT="$(python3 "$_MRG_GUARD_PY" "$_MRG_REPO_REAL" ${_MRG_TARGET_ARGS[@]+"${_MRG_TARGET_ARGS[@]}"} <<<"$COMMAND" 2>"$_JERR")" || _MRG_RC=$?
       if [ "$_MRG_RC" -ne 0 ] || { [ "$_MRG_RESULT" != "OK" ] && [ "$_MRG_RESULT" != "DENY" ]; }; then
         _MRG_NOTE="$(_judge_note "$_MRG_RC" "$_JERR")"
         rm -f "$_JERR"

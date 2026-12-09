@@ -317,6 +317,63 @@ else
   _assert_not_blocked "anchor-is-worktree Edit (guard self-disables via .git type check)" "$EXIT" "$STDOUT"
 fi
 
+
+# ---------------------------------------------------------------------------
+# Test 12+ (PR-3 / §17.6): target_dir の Worker は target の主 checkout (TARGET_DIR) 直下の
+# 編集を拒否される。target の worktree (.claude/worktrees/) は許可。cwd は見ない。
+# ---------------------------------------------------------------------------
+FAKE_TARGET="$TMPDIR_TEST/target-repo"
+FAKE_TARGET_WT="$FAKE_TARGET/.claude/worktrees/test-mission/t001-slug"
+mkdir -p "$FAKE_TARGET/.git" "$FAKE_TARGET/src" "$FAKE_TARGET_WT/src"
+_T_ENV=(AGENT_NAME=Sofia TARGET_DIR="$FAKE_TARGET" CREWVIA_TASKVIA=disabled TASKVIA_TOKEN="" SKILLS=bash)
+
+echo ""
+echo "--- Test 12: target の Worker が target 主 checkout を Edit / Write / MultiEdit / NotebookEdit → deny ---"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET}/src/a.py")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout Edit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_write_payload "${FAKE_TARGET}/new.txt")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout Write (new file)" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_multiedit_payload "${FAKE_TARGET}/src/a.py")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout MultiEdit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_notebookedit_payload "${FAKE_TARGET}/n.ipynb")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout NotebookEdit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET}/.claude/settings.local.json")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout .claude/ (not worktrees/)" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET}/.claude/worktrees/../src/a.py")" "${_T_ENV[@]}"); EXIT=$?
+_assert_blocked "target main checkout via .. traversal out of worktrees/" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 13: target の worktree 内の Edit / Write → not blocked (最重要) ---"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET_WT}/src/a.py")" "${_T_ENV[@]}"); EXIT=$?
+_assert_not_blocked "target own worktree Edit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_write_payload "${FAKE_TARGET_WT}/new.txt")" "${_T_ENV[@]}"); EXIT=$?
+_assert_not_blocked "target own worktree Write" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "src/a.py")" "${_T_ENV[@]}"); EXIT=$?
+_assert_not_blocked "relative path from cwd outside target (cwd 基準で target 外)" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 14: target の外 (crewvia の queue/・/tmp) → not blocked ---"
+STDOUT=$(_run_hook "$(_write_payload "${FAKE_REPO}/queue/missions/test-mission/tasks/t001.md")" "${_T_ENV[@]}"); EXIT=$?
+_assert_not_blocked "target Worker writes crewvia queue/ (outside TARGET_DIR)" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "/tmp/unrelated.txt")" "${_T_ENV[@]}"); EXIT=$?
+_assert_not_blocked "target Worker edits /tmp file" "$EXIT" "$STDOUT"
+
+echo ""
+echo "--- Test 15: Director / TASK_ID 未解決 / TARGET_DIR に .git 無し / TARGET_DIR=/ → not blocked ---"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET}/src/a.py")" \
+  AGENT_NAME=SomeDirector TARGET_DIR="$FAKE_TARGET"); EXIT=$?
+_assert_not_blocked "Director edits target main checkout" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "${FAKE_TARGET}/src/a.py")" \
+  AGENT_NAME=AdHocDebugger TARGET_DIR="$FAKE_TARGET" CREWVIA_TASKVIA=disabled TASKVIA_TOKEN="" SKILLS=bash); EXIT=$?
+_assert_not_blocked "no TASK_ID resolvable" "$EXIT" "$STDOUT"
+mkdir -p "$TMPDIR_TEST/plain-dir"
+STDOUT=$(_run_hook "$(_edit_payload "$TMPDIR_TEST/plain-dir/a.txt")" \
+  AGENT_NAME=Sofia TARGET_DIR="$TMPDIR_TEST/plain-dir" CREWVIA_TASKVIA=disabled TASKVIA_TOKEN="" SKILLS=bash); EXIT=$?
+_assert_not_blocked "TARGET_DIR without .git dir (guard self-disables)" "$EXIT" "$STDOUT"
+STDOUT=$(_run_hook "$(_edit_payload "/tmp/unrelated.txt")" \
+  AGENT_NAME=Sofia TARGET_DIR=/ CREWVIA_TASKVIA=disabled TASKVIA_TOKEN="" SKILLS=bash); EXIT=$?
+_assert_not_blocked "TARGET_DIR=/ (guard self-disables)" "$EXIT" "$STDOUT"
+
 echo ""
 echo "================================"
 echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"

@@ -1224,3 +1224,29 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 **trust**: `lib_trust.py check` は信頼済み repo の配下の worktree を通す (祖先の記録で判定)。対話の `claude` を worktree で起動したダイアログの有無は**この PR では実測していない** (対話の画面が要る)。
 
 **cutover / 戻し方**: §17.12 のとおり。merge は target の task が走っていない時に行い、merge 後に target 用の Worker を起動し直す。
+
+### 17.16 PR-3 の実績 (20261209 t005): 主 checkout を守る hook
+
+**変更**
+
+- `hooks/pre-tool-use.sh`: (1) target の編集ガード (新): `TARGET_DIR` 設定済み ∧ TASK_ID 解決済みの Worker の Edit / Write / MultiEdit / NotebookEdit が `realpath -m` で `TARGET_DIR` 配下かつ `TARGET_DIR/.claude/worktrees/` の外なら deny。パスだけで判定 (cwd は見ない)・`..` は正規化してから照合。(2) Bash の git ガード: `TARGET_DIR` 設定済みなら `lib_main_repo_git_guard.py` に `--target-dir <realpath>` を足して呼ぶ (anchor に target の絶対パス・`$TARGET_DIR` / `${TARGET_DIR}` を追加。`.claude/worktrees` への参照は従来どおり対象外)。
+- `hooks/lib_main_repo_git_guard.py`: `--target-dir` (値が無ければ rc 2 = hook は fail-closed)。target の絶対パスは「後ろが名前の続きでない」ときだけ参照 (`/repo` に対する `/repo-other` を誤爆させない)。旧い引数形は不変。
+- テスト: `scripts/test_worktree_edit_guard.sh` Test 12〜15・`scripts/test_main_repo_git_guard.sh` Test 20〜28。構造ガードの allowlist (`hooks/pre-tool-use.sh` の `.claude/worktrees` リテラル 1 → 2)。**赤の確認**: 旧 hook / 旧 lib に戻すと新しい 11 件が落ちる (cp の退避から戻した)。
+
+**誤爆の評価**
+
+| 場面 | 結果 | 理由 |
+|---|---|---|
+| target の worktree 内の Edit / Write・`cd <worktree> && git checkout -b / commit`・`git -C $TARGET_DIR/.claude/worktrees/… commit` | 通る | `.claude/worktrees/` は除外 |
+| target 主 checkout の `git status / log / fetch` | 通る | 破壊的動詞だけを見る |
+| `cd $TARGET_DIR && git checkout/switch/commit/reset…`・主 checkout の Edit / Write | **拒否** (狙い) | 事故 A |
+| crewvia の queue/ registry/ への書き込み・`/tmp` | 通る | TARGET_DIR の外 |
+| Director | 通る | role チェックで先に exit |
+| TASK_ID 未解決 (対話デバッグ) | 通る | 対象外 |
+| TARGET_DIR に `.git` ディレクトリが無い・`/` | 効かない側 | 主 checkout と確認できない (t014 と同じ判断) |
+| `plan.sh done "…cd $TARGET_DIR && git checkout…"` のように説明文に書いた引用 | 通る | クォートをマスク |
+| `/repo` に対する `/repo-other` | 通る | 名前の続きは参照にしない |
+| `plan.sh pull` の worktree 作成 (`git -C target worktree add`) | 影響なし | plan.sh の中の git で、Worker の Bash コマンドではない (hook は見ない) |
+| target の task の Worker が `$CREWVIA_REPO_ROOT` に対して破壊的 git | **新たに拒否** | 以前は TARGET_DIR 設定で crewvia 側の検査ごと対象外。同じ python で crewvia の anchor も照合する (本体の事故 A 型を target Worker からも防ぐ) |
+
+**既知の限界** (既存と同じ): 変数経由・相対パス (`cd ..`) での到達は検出できない。一次防御は worker.md の手順。戻し方: PR revert → `scripts/sync-main-checkout.sh` (hook は呼び出しのたびに読まれるので restart 不要)。

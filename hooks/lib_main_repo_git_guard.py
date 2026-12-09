@@ -108,6 +108,9 @@ DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上
 segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は安全な文字だけの裸の語か 1 つの引用だけ、区切りは
 && || ; | 改行、ヒアドキュメントは plan.sh の --result-file - だけ。それ以外 (包み・展開・引用のつなぎ・ファイルに
 書いて実行 …) は git の数を数えずに UNCERTAIN (= #468 前と同じ文字列判定の答え)。DENY は今までどおり確定。
+§17.19 (t003): 素直な形でも OK にするのは、(1) cd が確実に効いた (`_cd_surely_effective`: 最後の git より前に || が無い・
+最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
+みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -555,17 +558,18 @@ def _plain_bare_word(text, known):
 
 
 def _plain_segments(command, known):
-    """素直な形なら [(words, has_heredoc)] を返す (word = (text, quoted))。素直でなければ None。"""
+    """素直な形なら [(words, has_heredoc, sep)] を返す (word = (text, quoted)・sep = 後ろの区切り
+    `&&` `||` `;` `|` `\n` か末尾の None)。素直でなければ None。"""
     segs = []
     words = []
     heredoc_here = False
     pending = []      # (delim, quoted_delim, strip_tabs)
     i, n = 0, len(command)
 
-    def end_seg():
+    def end_seg(sep=None):
         nonlocal words, heredoc_here
         if words:
-            segs.append((words, heredoc_here))
+            segs.append([words, heredoc_here, sep])
         elif heredoc_here:
             return False
         words, heredoc_here = [], False
@@ -576,7 +580,7 @@ def _plain_segments(command, known):
         if ch in ' \t':
             i += 1
         elif ch == '\n':
-            if not end_seg():
+            if not end_seg('\n'):
                 return None
             i += 1
             while pending:
@@ -594,11 +598,11 @@ def _plain_segments(command, known):
                 if not found:
                     return None
         elif command.startswith('&&', i) or command.startswith('||', i):
-            if not words or not end_seg():
+            if not words or not end_seg(command[i:i + 2]):
                 return None
             i += 2
         elif ch in ';|':
-            if not words or not end_seg():
+            if not words or not end_seg(ch):
                 return None
             i += 1
         elif command.startswith('<<<', i):
@@ -662,7 +666,7 @@ def _plain_segments(command, known):
             i = k
     if pending or not end_seg():
         return None
-    return segs
+    return [tuple(x) for x in segs]
 
 
 def _plain_segment(words, has_heredoc, known):
@@ -703,7 +707,32 @@ def _is_plain(command, known):
     segs = _plain_segments(command, known)
     if not segs:
         return False
-    return all(_plain_segment(w, h, known) for w, h in segs)
+    if not all(_plain_segment(w, h, known) for w, h, _ in segs):
+        return False
+    return _cd_surely_effective(segs)
+
+
+def _cd_surely_effective(segs):
+    """t003 (#469 レビュー P1-1): 評価器は cd がすべて今のシェルで効いたとして追う。それが構造で言えるときだけ True。
+
+    cd を含むなら: (1) 最後の git より前に `||` を置かない (`a || cd W && git …` は a が成功すると cd を飛ばして git が
+    動く)。(2) 最初の cd から最後の git までの区切りは `&&` だけ (`;` / 改行 / `|` / `||` の後ろの git は cd が
+    失敗しても動く。cd が失敗すれば `&&` で後続が止まるので行き先の存在は確かめなくてよい)。(3) cd はパイプの
+    どちら側にも置かない (パイプの中の cd はサブシェルで動き、元のシェルに効かない)。"""
+    cds = [i for i, (w, _h, _s) in enumerate(segs) if w[0] == ('cd', False)]
+    if not cds:
+        return True
+    gits = [i for i, (w, _h, _s) in enumerate(segs)
+            if not w[0][1] and (w[0][0] == 'git' or _PLAIN_GIT_HEAD_RE.fullmatch(w[0][0]))]
+    last_git = max(gits) if gits else -1
+    if any(segs[i][2] == '||' for i in range(last_git)):
+        return False
+    if any(segs[i][2] != '&&' for i in range(cds[0], last_git)):
+        return False
+    for i in cds:
+        if segs[i][2] == '|' or (i > 0 and segs[i - 1][2] == '|'):
+            return False
+    return True
 
 
 def _is_destructive(sub, rest):
@@ -740,6 +769,12 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             cur = stack.pop() if stack else None
             continue
         words = tok[1]
+        # t003 (#469 レビュー P1-2): 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的とみなしうる segment か。語を全部
+        # (引用の中身も・展開後も) つないで当てるので文字列判定の集合より広い (= 漏れが無い)。評価器自身の
+        # 「破壊的」(_is_destructive) に当たらないのにこれに当たる segment が主 checkout (または決まらない場所) で
+        # 動くなら、評価器は答えを出さず UNCERTAIN (= 文字列判定の答え)。DENY は足さない (誤爆を増やさない)。
+        string_destructive = bool(DESTRUCTIVE_VERB_RE.search(' '.join(w for w, _ in words)))
+        cur_before = cur
         k = 0
         while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
             k += 1
@@ -747,6 +782,9 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             continue
         head = words[k][0]
         args = words[k + 1:]
+        if not _is_git_word(head) and string_destructive \
+                and (cur_before is None or _in_main_checkout(cur_before, anchors)):
+            uncertain = True
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -759,6 +797,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         elif _is_git_word(head):
             sub, rest, eff = _git_effective_dir(args, cur)
             if not _is_destructive(sub, rest):
+                if string_destructive and (eff is None or _in_main_checkout(eff, anchors)):
+                    uncertain = True
                 continue
             if eff is None:
                 uncertain = True

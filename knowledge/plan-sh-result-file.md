@@ -21,6 +21,7 @@
 * 拒否は全部 `_usage_exit`（exit 2、queue / registry に 1 バイトも書かない）:
   位置引数との併用 / 読めない（無い・ディレクトリ・FIFO・権限）/ 空・空白のみ / UTF-8 でない。
   読みは `lib_task_cards.read_regular_text_or_unreadable`（不変条件 1）。「読めない」を空の Result に潰さない。
+* **標準入力を指すパスは断る**（12-08 pw-elni t005）: `--result-file` / `--notes-file` が `/dev/stdin` / `/dev/fd/0` / `/proc/<pid|self>/fd/0`、または stat が python の fd 0 と同じ実体のパスなら exit 2・何も書かない。python から見た標準入力は plan.sh 自身（ヒアドキュメント）で、読むと Result が plan.sh のソースになるため。出口は `--result-file -`。判定は `plan.sh` の `_path_points_at_python_stdin` 1 か所（`read_body_arg` が呼ぶ）。テスト: `tests/test_plan_result_file.py::test_result_file_pointing_at_stdin_is_rejected_and_writes_nothing`。
 * 位置引数は**後方互換で残す**。`scripts/kai-review.sh` は `"$PLAN_SH" done … "$DONE_MSG"` / `needs-director … "$1"`
   と**変数**で渡している。シェルは変数の展開結果を再展開しない（コマンド置換は**リテラルの**二重引用符本文だけの問題）
   ので危険が無く、変更していない（変えないことが受入条件）。

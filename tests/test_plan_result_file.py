@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+from target_repo_fixture import make_target_repo
 import os
 import pathlib
 import re
@@ -54,8 +55,7 @@ class Sandbox:
     def __init__(self, root: pathlib.Path):
         self.root = root
         self.queue = root / "queue"
-        self.target = root / "work"
-        self.target.mkdir()
+        self.target = make_target_repo(root / "work")
         self.names = AutoName()                 # E5 PR-2: 自分の pull の execution_id を報告で名乗る
 
     def env(self, **extra):

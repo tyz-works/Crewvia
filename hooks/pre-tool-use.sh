@@ -224,7 +224,7 @@ fi
 #   - .claude/worktrees/ 配下 (= 自分の worktree、または他 Worker の worktree。
 #     いずれも main checkout そのものではないので対象外)
 #   - $CREWVIA_REPO の外 (target project 等、無関係のパス)
-# 注意: cwd は見ない。「TARGET_DIR 未設定なら plan.sh pull は worktree を返すか、
+# 注意: cwd は見ない。「どの Worker も (TARGET_DIR の有無によらず。target repo の task も §17) plan.sh pull は worktree を返すか、
 # 失敗で exit 1 して JSON を出さない (card は needs_director。GIT-05。01c E2 から、JSON を出す前に試行を start
 # (reserved → running) するので、start の CAS が外れた pull も exit 1・JSON なし)」という不変条件があるため、TASK_ID 解決済み + TARGET_DIR
 # 未設定なのに worktree の外を指すパスを編集しようとしている時点で、cwd が実際どこに

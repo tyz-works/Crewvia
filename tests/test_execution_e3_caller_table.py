@@ -582,7 +582,7 @@ def test_a_target_dir_task_is_reported_with_the_id_from_the_pull_json(box, tmp_p
                  "--target-dir", str(td))
     assert p.returncode == 0, p.stderr
     res = json.loads(p.stdout)
-    assert res["worktree_path"] is None                                      # `.crewvia-env` は無い。JSON が唯一の入手経路
+    assert res["worktree_path"]                                              # PR-2: target の task も worktree を持つ (名乗りは JSON の execution_id が唯一の入手経路)
     bad = run(box, *report_argv("done"), "--execution", OTHER_ID)
     assert bad.returncode == 3
     ok = run(box, *report_argv("done"), "--execution", res["execution_id"])

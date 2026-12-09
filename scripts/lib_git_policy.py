@@ -491,8 +491,27 @@ def pr_base(policy: GitPolicy) -> str:
 
 
 def resolve_task(policy: GitPolicy, *, repo_root: str, mission_slug: str, task_id: str,
-                 task_slug: str) -> dict:
-    """CLI `resolve-task` の出力。base は両方の候補を返し、選ぶのは呼び出し元の `git show-ref`。"""
+                 task_slug: str, target_base: str = None) -> dict:
+    """CLI `resolve-task` の出力。base は両方の候補を返し、選ぶのは呼び出し元の `git show-ref`。
+
+    `target_base` を渡すと **target repo の形** (knowledge/git-policy.md §17.4): base_remote / base_local / pr_base は
+    全部その既定 branch (呼び出し元が git で観測した値。mission の `base_branch` / `pr_base` は読まない)。
+    外から来る値なので `branch_name_problem` を通す。branch / worktree_path の式は同じ。
+    """
+    branch = task_branch(policy, mission_slug=mission_slug, task_id=task_id, task_slug=task_slug)
+    worktree_path = task_worktree_path(policy, repo_root=repo_root, mission_slug=mission_slug,
+                                       task_id=task_id, task_slug=task_slug)
+    if target_base is not None:
+        problem = branch_name_problem(target_base) if isinstance(target_base, str) else "文字列でない"
+        if problem:
+            raise GitPolicyError("invalid_value", "target_base", f"既定 branch として使えない: {problem}")
+        return {
+            "branch": branch,
+            "worktree_path": worktree_path,
+            "base_remote": f"{REMOTE}/{target_base}",
+            "base_local": target_base,
+            "pr_base": target_base,
+        }
     return {
         "branch": task_branch(policy, mission_slug=mission_slug, task_id=task_id, task_slug=task_slug),
         "worktree_path": task_worktree_path(policy, repo_root=repo_root, mission_slug=mission_slug,
@@ -514,8 +533,12 @@ def _build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("resolve-task")
     for a in ("--queue", "--mission", "--task", "--task-slug", "--repo-root"):
         r.add_argument(a, required=True)
+    r.add_argument("--target-base", default=None,
+                   help="target repo の task: 観測した既定 branch (base / PR base をこれにする。mission の git: の base は読まない)")
     r.add_argument("--lines", action="store_true",
                    help="JSON でなく値だけを 1 行ずつ (branch / worktree_path / base_remote / base_local / pr_base の順)")
+    sub.add_parser("target-constants", help="target repo の task 用の固定値 (helper が git を呼ぶときの名前)。1 行ずつ: "
+                   "origin の既定 branch を指す ref / remote-tracking の prefix / info/exclude に足す 2 行")
     b = sub.add_parser("pr-base")
     for a in ("--queue", "--mission"):
         b.add_argument(a, required=True)
@@ -527,13 +550,24 @@ def _build_parser() -> argparse.ArgumentParser:
 RESOLVE_TASK_LINE_ORDER = ("branch", "worktree_path", "base_remote", "base_local", "pr_base")
 
 
+def target_constants() -> list:
+    """target repo の task 用の固定値 (knowledge/git-policy.md §17)。git-helpers.sh は branch / ref / worktree root の
+    文字列を自前で持たず (構造ガード)、ここから得る。順: origin の既定 branch を指す symbolic ref・remote-tracking の
+    prefix (`origin/`)・target の info/exclude に足す 2 行 (worktree root と `.crewvia-env`)。"""
+    return [f"refs/remotes/{REMOTE}/HEAD", f"{REMOTE}/", f"/{DEFAULT_WORKTREE_ROOT}/", "/.crewvia-env"]
+
+
 def main(argv=None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.verb == "target-constants":
+        print("\n".join(target_constants()))
+        return 0
     try:
         policy = load_git_policy(args.mission, queue_dir=args.queue)
         if args.verb == "resolve-task":
             out = resolve_task(policy, repo_root=args.repo_root, mission_slug=args.mission,
-                               task_id=args.task, task_slug=args.task_slug)
+                               task_id=args.task, task_slug=args.task_slug,
+                               target_base=args.target_base)
         else:
             out = {"pr_base": pr_base(policy)}
     except GitPolicyError as e:

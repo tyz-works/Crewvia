@@ -98,7 +98,7 @@ def test_a_non_time_now_is_refused_before_anything_is_written(tmp_path):
     assert box.snapshot() == before
 
 
-def test_target_dir_task_goes_through_the_controller_without_a_worktree(box, tmp_path):
+def test_target_dir_task_goes_through_the_controller_with_a_worktree(box, tmp_path):
     td = tmp_path / "target"
     td.mkdir()
     path = box.queue / "missions" / MISSION / "tasks" / "t001.md"
@@ -106,10 +106,11 @@ def test_target_dir_task_goes_through_the_controller_without_a_worktree(box, tmp
     p = box.plan("pull", "--agent", "Ren", "--skills", "code", "--task", "t001", "--mission", MISSION,
                  "--target-dir", str(td))
     res = out(p)
-    assert res["worktree_path"] is None and XID_RE.fullmatch(res["execution_id"])
+    assert res["worktree_path"] and XID_RE.fullmatch(res["execution_id"])      # PR-2: target の task も worktree を持つ
     meta = box.card()
     assert meta["execution_status"] == "running" and meta["current_execution_id"] == res["execution_id"]
-    assert box.record(res["execution_id"])["git"]["worktree"] is None
+    git = box.record(res["execution_id"])["git"]
+    assert git["worktree"] == res["worktree_path"] and git["pr_base"] == "main"      # 2 行目 (観測した既定 branch) が record に入る
 
 
 def test_a_second_attempt_closes_the_first_and_counts_up(box):

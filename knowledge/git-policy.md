@@ -1208,3 +1208,19 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 - テスト: `tests/start-sh-target-dir-writes-nothing.bats` (使い捨ての git repo を target に start.sh worker を起動し、`git status --porcelain --ignored` が空・`.claude/` 無し・registry 側に 2 ファイル・起動コマンドが registry のパスを渡す・旧ファイルの撤去)・`tests/target-dir-settings-revert.bats` (cleanup の `--list` / `--apply`)。**赤の確認**: 修正前の start.sh では 3 件とも落ちた。
 - 戻し方: PR revert → `scripts/sync-main-checkout.sh`。旧版が target に書き直すだけ。registry 側のファイルは残ってよい。
 
+
+### 17.15 PR-2 の実績 (20261209 t003): target の task にも Worker 用の worktree
+
+**変更 (§17.3〜§17.8 のとおり)**
+
+- `scripts/git-helpers.sh`: `crewvia_create_worktree <mission> <task> <slug> [<repo_root>]`。第 4 引数があるときだけ target モード。順序は T2 (`_crewvia_target_preflight`: `--show-toplevel` が target_dir と一致・`.git` が dir) → T1 (`_crewvia_target_default_branch`: origin の既定 branch を指すローカルの ref → 無ければ `ls-remote --symref` (timeout 30。`GIT_TERMINAL_PROMPT=0`)・branch 名は Resolver の許可集合) → Resolver (`--target-base`) → T4 (`_crewvia_target_exclude`: common dir の `info/exclude` に 2 行・追記だけ・worktree ロックと同じ lock ファイルで直列) → W2 (既存 worktree の再利用。既定 branch の観測だけやり直し・fetch しない) → fetch (既定 branch だけ・`http.lowSpeedTime=60`・失敗しても remote-tracking があれば続行) → remote-tracking が無ければ T1 (local へ倒さない) → T3 (branch が別の worktree で使用中) → `worktree add`。stdout は **2 行** (path・既定 branch)。本体モード (第 4 引数なし) は 1 行のまま。
+- `scripts/lib_git_policy.py`: `resolve-task --target-base <b>` (base_remote / base_local / pr_base が全部 `<b>`・mission の `git:` の base は読まないが `git:` の検査は通す)。`target-constants` (helper が git に渡す ref 名・`info/exclude` の 2 行。helper は branch / ref / worktree root の文字列を自前で持たない = 構造ガードの allowlist は増やしていない)。
+- `scripts/plan.sh`: pull は target の task も helper を呼ぶ (`cwd=<target_dir>`・第 4 引数)。`target_dir` が存在する絶対パスの dir でなければ T2。2 行目が無い・空・許可集合外なら T1。2 行目は `_pull_git_context(target_base=)` で record の `git.pr_base` に入る。`plan pr-base` は §17.5 の (a)(b)(c) (`_target_pr_base_from_record`。読むのは `lib_state_store.read_execution_record` で Controller の呼び出し元は増えていない)。`--diff-ref` は (a) なら `origin/<pr_base>`・(b) は local の `main`・(c) は exit 1。
+- `scripts/kai-review.sh`: card の `target_dir` / `pr_repo` を読み、`WORK_DIR` (PR の fetch・一時 worktree・base の fetch) と `gh pr view` (`--repo` か cwd) を target に、PR base を `plan.sh pr-base` に切り替える。card が読めない・target_dir が無ければ従来どおり crewvia 本体。
+- `agents/worker.md`・`hooks/pre-tool-use.sh` のコメント: 「null の成功は無い」「主 checkout は編集しない」。
+
+**テスト**: `tests/test_git_policy_pull_and_pr_base_cutover.py` に target の pull (worktree が target の中にできる・主 checkout と worktree の両方で `git status` が空・`info/exclude` が増えない・P1 / N2 / T1 / T2)・§17.11 の 2 件 (① 全キー null の `git` 欄 → `pr-base` / `--diff-ref` は main ② `git.worktree` 非 null で `pr_base` が null・空・不正・record が読めない → exit 1・stdout 空) を足した。旧仕様 (target は worktree なし・常に main) の 3 件は新仕様に書き換えた。**赤の確認**: `plan pr-base` が record を読まず常に main を返す欠陥を入れると、新しい 7 件が落ちる。
+
+**trust**: `lib_trust.py check` は信頼済み repo の配下の worktree を通す (祖先の記録で判定)。対話の `claude` を worktree で起動したダイアログの有無は**この PR では実測していない** (対話の画面が要る)。
+
+**cutover / 戻し方**: §17.12 のとおり。merge は target の task が走っていない時に行い、merge 後に target 用の Worker を起動し直す。

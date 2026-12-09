@@ -1551,6 +1551,30 @@ else
 fi
 
 echo ""
+echo "--- PR-2: card に target_dir がある review は target repo を見る (PR の fetch・一時 worktree・base。crewvia 本体の repo ではない) ---"
+TARGET_REPO="$TMPDIR_TEST/target-repo"
+git init -q -b trunk "$TARGET_REPO"
+git -C "$TARGET_REPO" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+write_task t243 "PR-2 target repo review"
+sed -i "s|^target_dir: null|target_dir: $TARGET_REPO|" "$TASKS_DIR/t243.md"
+FAKE_GH_HEAD_BRANCH="feature-branch" FAKE_CODEX_FIXTURE="$FIXTURES_DIR/clean.txt" \
+  run_kai --pr 1 --task t243 --mission "$MISSION_SLUG" --dry-run > "$TMPDIR_TEST/t243.out" 2>&1 || true
+if grep -qF "Repo root (unaffected by review): $TARGET_REPO" "$TMPDIR_TEST/t243.out"; then
+  pass "target_dir の card → WORK_DIR は target repo (crewvia 本体の repo に倒れない)"
+else
+  fail "target_dir の card は target repo を WORK_DIR にする (see $TMPDIR_TEST/t243.out)"
+fi
+write_task t244 "PR-2 relative target"
+sed -i "s|^target_dir: null|target_dir: relative/path|" "$TASKS_DIR/t244.md"
+FAKE_GH_HEAD_BRANCH="feature-branch" FAKE_CODEX_FIXTURE="$FIXTURES_DIR/clean.txt" \
+  run_kai --pr 1 --task t244 --mission "$MISSION_SLUG" --dry-run > "$TMPDIR_TEST/t244.out" 2>&1
+rc244=$?
+if [[ $rc244 -ne 0 ]] && grep -q "存在する絶対パスの dir ではありません" "$TMPDIR_TEST/t244.out"; then
+  pass "target_dir が絶対パスの実在 dir でない → NEEDS FIX (本体 repo に倒さない)"
+else
+  fail "bad target_dir must stop the review — rc=$rc244 (see $TMPDIR_TEST/t244.out)"
+fi
+
 echo "--- G3: diff base — policy を決められない (git: が壊れている) → main に倒さず NEEDS FIX・codex を呼ばない ---"
 cp "$MISSION_YAML_BACKUP" "$QUEUE/missions/$MISSION_SLUG/mission.yaml"
 printf 'git:\n  mode: integration\n' >> "$QUEUE/missions/$MISSION_SLUG/mission.yaml"

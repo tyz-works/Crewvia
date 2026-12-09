@@ -378,19 +378,19 @@ def test_qa_diff_for_a_default_mission_is_origin_main(repo, docs):
     assert p.stdout.split() == ["change.txt"]
 
 
-def test_qa_diff_of_a_target_dir_task_is_local_main_with_no_origin_remote(repo, docs):
-    """TARGET_DIR の checkout には `origin` が無いことがある。`origin/*` に倒す欠陥版ならここで落ちる。"""
+def test_qa_diff_of_a_target_dir_task_uses_the_target_default_branch_in_its_worktree(repo, docs):
+    """PR-2 (§17.5): target の task も worktree を持ち、diff の base は pull が記録した target の既定 branch の `origin/<既定>`
+    (pull が fetch 済み)。旧仕様 (TARGET_DIR の checkout に origin が無いので local の main) は worktree 無しで走った旧 task だけ。"""
     card = repo.card_path()
     card.write_text(card.read_text().replace("target_dir: null", f"target_dir: {repo.root}"))
     p = repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001", "--mission", MISSION,
                   "--target-dir", str(repo.root))
     assert p.returncode == 0, p.stderr
-    git(repo.root, "checkout", "-q", "-b", "feature")
-    (repo.root / "change.txt").write_text("x\n")
-    git(repo.root, "add", "change.txt")
-    git(repo.root, "commit", "-q", "-m", "change")
-    git(repo.root, "remote", "remove", "origin")
-    p = docs.run(qa_diff_script(), repo.root)
+    wt = pathlib.Path(json.loads(p.stdout)["worktree_path"])
+    (wt / "change.txt").write_text("x\n")
+    git(wt, "add", "change.txt")
+    git(wt, "commit", "-q", "-m", "change")
+    p = docs.run(qa_diff_script(), wt)
     assert p.returncode == 0, p.stderr
     assert p.stdout.split() == ["change.txt"]
 

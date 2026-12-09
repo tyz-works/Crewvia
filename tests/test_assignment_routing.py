@@ -948,7 +948,11 @@ def test_dispatcher_and_pull_agree_on_target_matching(sb, tmp_path):
         # 実在するディレクトリで置き換える (plan.sh add は存在確認をするが、pull は文字列比較)
         box.card("t001", target=task_target or "null")
         r = _pull(box, "t001", env_target=worker_target)
-        assert (r.returncode == 0) is expected, (name, r.returncode, r.stderr)
+        # 受理 = exit 3 (target が合わない拒否) で**ない**こと。PR-2 から target の task の pull は受理の後に target repo の
+        # worktree を作るので、この表の架空の target_dir (実在しない dir) では T2 で exit 1 になる。それは規則の一致とは別の話。
+        assert (r.returncode != 3) is expected, (name, r.returncode, r.stderr)
+        if expected and task_target:
+            assert r.returncode in (0, 1) and (r.returncode == 0 or "(T2)" in r.stderr), (name, r.returncode, r.stderr)
 
 
 class TestStartCommandWhenNamePoolIsExhausted:

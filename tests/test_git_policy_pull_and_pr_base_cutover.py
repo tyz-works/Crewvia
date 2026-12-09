@@ -240,33 +240,131 @@ def test_pr_base_refuses_a_broken_policy_instead_of_returning_main(repo, git_blo
     assert_refused(repo.pr_base("--mission", MISSION, "--task", "t001"), "git policy")
 
 
-def test_target_dir_task_gets_main_whatever_the_mission_says(repo):
-    repo.set_git(pr_base="staging")
+def _make_target_card(repo):
     card = repo.card_path()
     card.write_text(card.read_text().replace("target_dir: null", f"target_dir: {repo.root}"))
-    p = repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001",
-                  "--mission", MISSION, "--target-dir", str(repo.root))
+
+
+def _target_pull(repo):
+    return repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001",
+                     "--mission", MISSION, "--target-dir", str(repo.root))
+
+
+def test_target_dir_task_gets_the_target_default_branch_whatever_the_mission_says(repo):
+    """PR-2 (§17.5): target の task の PR base は、pull が record に記録した target repo の既定 branch
+    (mission の `git:` の pr_base = crewvia 本体の repo の値は読まない)。"""
+    repo.set_git(pr_base="staging")
+    _make_target_card(repo)
+    p = _target_pull(repo)
     assert p.returncode == 0, p.stderr
-    assert json.loads(p.stdout)["worktree_path"] is None
+    assert json.loads(p.stdout)["worktree_path"] == str(repo.wt)
     assert repo.pr_base().stdout == "main\n"
-    assert repo.pr_base("--diff-ref").stdout == "main\n", "TARGET_DIR の checkout に origin/main があるとは限らない (local の main)"
+    assert repo.pr_base("--diff-ref").stdout == "origin/main\n"
     named = repo.pr_base("--mission", MISSION, "--task", "t001", agent=None)
     assert named.stdout == "main\n"
 
 
-def test_target_dir_pull_is_unchanged_no_worktree_no_env_file_and_helper_not_needed(repo):
-    """target_dir の task (範囲外) は G3 でも worktree を作らず、helper も Resolver も呼ばない (helper が無くても通る)。"""
-    repo.add_to_mission_yaml("git:\n  mode: integration\n")      # 壊れた policy でも target_dir の pull は止まらない
-    (repo.root / "scripts" / "git-helpers.sh").unlink()
-    card = repo.card_path()
-    card.write_text(card.read_text().replace("target_dir: null", f"target_dir: {repo.root}"))
-    p = repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001",
-                  "--mission", MISSION, "--target-dir", str(repo.root))
+def test_target_dir_pull_creates_the_worktree_and_keeps_git_status_clean(repo):
+    """worktree と .crewvia-env は target の info/exclude で隠れる (主 checkout も worktree も git status が空)。"""
+    _make_target_card(repo)
+    p = _target_pull(repo)
     assert p.returncode == 0, p.stderr
     out = json.loads(p.stdout)
-    assert out["worktree_path"] is None and out["target_dir"] == str(repo.root)
-    assert not (repo.root / ".claude" / "worktrees").exists()
-    assert not list(repo.root.rglob(".crewvia-env"))
+    assert out["worktree_path"] == str(repo.wt) and (repo.wt / ".crewvia-env").is_file()
+    status = git(repo.root, "status", "--porcelain").stdout
+    assert ".claude" not in status and ".crewvia-env" not in status, status
+    assert git(repo.wt, "status", "--porcelain").stdout == ""
+    exclude = (repo.root / ".git" / "info" / "exclude").read_text().splitlines()
+    assert "/.claude/worktrees/" in exclude and "/.crewvia-env" in exclude
+    # 再 pull (W2) で 2 行が増えない
+    again = _target_pull(repo)      # 同じ Worker の再 pull (W2 の経路でも info/exclude は増えない)
+    exclude2 = (repo.root / ".git" / "info" / "exclude").read_text().splitlines()
+    assert exclude2.count("/.claude/worktrees/") == 1 and exclude2.count("/.crewvia-env") == 1
+
+
+def test_target_dir_pull_does_not_skip_the_policy_check(repo):
+    """mission.yaml の `git:` の検査は target の task でも通す (P1)。helper が無ければ N2。どちらも成功の null にしない。"""
+    repo.add_to_mission_yaml("git:\n  mode: integration\n")
+    _make_target_card(repo)
+    p = _target_pull(repo)
+    assert p.returncode == 1 and p.stdout == "", (p.stdout, p.stderr)
+    assert "(P1)" in p.stderr
+
+
+def test_target_dir_pull_without_the_helper_fails_closed(repo):
+    (repo.root / "scripts" / "git-helpers.sh").unlink()
+    _make_target_card(repo)
+    p = _target_pull(repo)
+    assert p.returncode == 1 and p.stdout == "", (p.stdout, p.stderr)
+    assert "(N2)" in p.stderr
+
+
+def test_target_dir_that_is_a_subdirectory_is_refused_as_t2(repo):
+    sub = repo.root / "sub"
+    sub.mkdir()
+    card = repo.card_path()
+    card.write_text(card.read_text().replace("target_dir: null", f"target_dir: {sub}"))
+    p = repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001",
+                  "--mission", MISSION, "--target-dir", str(sub))
+    assert p.returncode == 1 and p.stdout == "", (p.stdout, p.stderr)
+    assert "(T2)" in p.stderr
+
+
+def test_target_repo_without_a_remote_default_branch_is_t1_not_main(repo):
+    git(repo.root, "remote", "remove", "origin")
+    _make_target_card(repo)
+    p = _target_pull(repo)
+    assert p.returncode == 1 and p.stdout == "", (p.stdout, p.stderr)
+    assert "(T1)" in p.stderr
+
+
+def _record_path(repo):
+    xid = repo.card()["current_execution_id"]
+    return repo.queue / "missions" / MISSION / "executions" / f"{xid}.json"
+
+
+def _edit_record_git(repo, **fields):
+    path = _record_path(repo)
+    rec = json.loads(path.read_text())
+    rec["git"].update(fields)
+    path.write_text(json.dumps(rec))
+
+
+def test_old_target_task_without_a_worktree_still_gets_main(repo):
+    """PR-2 のテスト ① (§17.11): worktree 無しで走った旧 task の record は `git` 欄が**全部 null の 5 キー**を持つ。
+    「欄が無い」でなく `git.worktree` が null かで旧 task を判定するので、pr-base / --diff-ref は今までどおり main (local)。"""
+    _make_target_card(repo)
+    assert _target_pull(repo).returncode == 0
+    _edit_record_git(repo, branch=None, base=None, pr_base=None, worktree=None, head_at_start=None)
+    assert json.loads(_record_path(repo).read_text())["git"] == {
+        "branch": None, "base": None, "pr_base": None, "worktree": None, "head_at_start": None}
+    assert repo.pr_base().stdout == "main\n"
+    assert repo.pr_base("--diff-ref").stdout == "main\n"
+    assert repo.pr_base("--mission", MISSION, "--task", "t001", agent=None).stdout == "main\n"
+
+
+@pytest.mark.parametrize("bad", [None, "", "origin/x", "has space", 7])
+def test_target_task_with_a_worktree_but_no_usable_pr_base_is_refused(repo, bad):
+    """テスト ② : `git.worktree` が非 null なのに `git.pr_base` が null・空・不正 → exit 1・stdout 空 (main に倒さない)。"""
+    _make_target_card(repo)
+    assert _target_pull(repo).returncode == 0
+    _edit_record_git(repo, pr_base=bad)
+    for extra in ([], ["--diff-ref"]):
+        assert_refused(repo.pr_base(*extra))
+    assert_refused(repo.pr_base("--mission", MISSION, "--task", "t001", agent=None))
+
+
+def test_target_task_whose_record_is_unreadable_or_malformed_is_refused(repo):
+    _make_target_card(repo)
+    assert _target_pull(repo).returncode == 0
+    path = _record_path(repo)
+    good = path.read_text()
+    for broken in ("{not json", "[]", json.dumps({"schema_version": 1})):
+        path.write_text(broken)
+        assert_refused(repo.pr_base())
+        assert_refused(repo.pr_base("--diff-ref"))
+    path.write_text(good)
+    assert repo.pr_base().stdout == "main\n"
 
 
 def test_named_form_ignores_ownership_and_status(repo):

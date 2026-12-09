@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+from target_repo_fixture import make_target_repo
 import os
 import pathlib
 import re
@@ -62,8 +63,7 @@ class Sandbox:
         self.root = root
         self.names = AutoName()
         self.queue = root / "queue"
-        self.target = root / "work"      # task の target_dir (worktree を作らせないため)
-        self.target.mkdir()
+        self.target = make_target_repo(root / "work")     # task の target_dir (PR-2 から target の task も worktree を作る = 本物の git repo)
 
     def env(self, **extra):
         env = {

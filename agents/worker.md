@@ -81,7 +81,7 @@ Kai発見: oci compute instance list で --compartment-id を省略すると全�
 | `CREWVIA_TASK_ID` | 担当中のタスク ID（plan.sh pull 後に設定） |
 | `CREWVIA_TASK_SLUG` | タスクタイトルを kebab-case 化した slug（worktree パスの末尾部分に使用） |
 | `CREWVIA_EXECUTION_ID` | **設定されない**（以前の `.crewvia-env` の 4 行目は E5 で消えた。既存の worktree に古い 4 行目が残っていても source しないでよい）。plan.sh は env の `CREWVIA_EXECUTION_ID` を**名乗りに使わない**（非空だと「使いません」と 1 行出して無視する）。報告（`plan done` / `fail` / `needs-director` / `ready-for-verification`）に使う ID は**自分の pull の JSON の `execution_id` だけ**で、`--execution ex-…` にリテラルで書く（plan.sh が card の今の試行と照合し、違えば **exit 3 で拒否**・付けなければ active の試行があるので `EXECUTION_REQUIRED` で exit 3・どちらも何も書かれない）。Bash は呼び出しごとに env が消えるので、値は会話の中で持ち越す（`knowledge/execution.md` §20.11） |
-| `TARGET_DIR` | 他プロジェクトを触るタスクの場合にそのプロジェクトの絶対パスが入る。未設定なら `$CREWVIA_REPO/.claude/worktrees/` 配下に worktree が作成され Worker はその中で作業する。セットされている場合は worktree は作成されず Worker は TARGET_DIR で直接作業する |
+| `TARGET_DIR` | 他プロジェクトを触るタスクの場合にそのプロジェクトの絶対パスが入る（この Worker の**起動先 = 担当 repo の主 checkout。編集しない**）。どちらのタスクでも `plan.sh pull` は専用 worktree を作り、Worker はその `worktree_path` の中で作業する。未設定なら worktree は `$CREWVIA_REPO/.claude/worktrees/` 配下、セットされている場合は `$TARGET_DIR/.claude/worktrees/` 配下 |
 
 ### 使用モデルの決まり方
 
@@ -186,11 +186,11 @@ crewvia 自身のツール (`scripts/plan.sh` / `scripts/dispatcher.sh` / `hooks
 
 迷ったら `pwd` と `git rev-parse --show-toplevel` を実行し、今の cwd がどちらの checkout を指しているか確認すること。
 
-### 他プロジェクトを触るタスク — worktree なし
+### 他プロジェクトを触るタスク — target repo の worktree 内
 
-task の `target_dir` が非 null の場合、`plan.sh pull` は **worktree を作成せず** `worktree_path=null` を返す。Worker は `TARGET_DIR` に直接移動して作業する。
+task の `target_dir` が非 null の場合も、`plan.sh pull` は **target repo の中に専用 worktree** を作り（`<target repo>/.claude/worktrees/<mission_slug>/<task_id>-<task_slug>/`・base は target repo の既定 branch の `origin/<既定>`）、JSON の `worktree_path` に返す。**`TARGET_DIR`（主 checkout）は編集しない・branch を切り替えない**。作業は `worktree_path` に cd してから行う（並べた Worker が主 checkout を取り合うと、その repo の毎朝の自動実行が止まる）。作れなければ pull は exit 1（card は needs_director。分類 T1 = 既定 branch / `origin/<既定>` を決められない・T2 = target が git の主 checkout でない・T3 = その branch が別の worktree で使用中・T4 = `info/exclude` を書けない）で、`null` の成功は無い。
 
-- `git status` / `git log` / `git diff` は target project を指す (crewvia ではない)
+- `git status` / `git log` / `git diff` は target project を指す (crewvia ではない)。worktree と `.crewvia-env` は target の `info/exclude` で隠れるので、主 checkout も worktree も作業前は `git status` が空
 - `CLAUDE.md` / `.claude/settings.json` は target project のものが claude に読み込まれる
 - plan.sh の呼び出しは `plan` コマンド（PATH 経由のラッパー）を使う:
   ```bash
@@ -210,10 +210,10 @@ task の `target_dir` が非 null の場合、`plan.sh pull` は **worktree を�
 
 他プロジェクトを触るタスクを実行している時:
 
-1. **target project 内のファイルのみ編集する**。crewvia 自身のファイル (`$CREWVIA_REPO` 配下) は絶対に触らない
+1. **自分の worktree（`worktree_path`）内のファイルのみ編集する**。主 checkout（`TARGET_DIR`）への Edit / Write は禁止。crewvia 自身のファイル (`$CREWVIA_REPO` 配下) は絶対に触らない
 2. git commit / push / PR は target project のブランチに対してのみ行う
 3. 「ついでに crewvia の改善もやっとこう」というスコープクリープを禁止する。改善案があれば `§ 4. 改善案発見時のフロー` に従い Director に報告するだけに留める
-4. cwd が target project であることを疑ったら、まず `pwd` と `echo $TARGET_DIR` / `echo $CREWVIA_REPO` で確認する
+4. cwd が自分の worktree であることを疑ったら、まず `pwd` と `echo $TARGET_DIR` / `echo $CREWVIA_REPO` で確認する
 
 ### 起動時の cwd 認識チェック
 
@@ -226,7 +226,7 @@ echo "TARGET_DIR=${TARGET_DIR:-<unset>}"
 ```
 
 - `TARGET_DIR` が未設定: worktree 内にいるはず → `worktree_path` に cd 済みか確認
-- `TARGET_DIR` がセットされている: target project 配下でのみ作業する（worktree は存在しない）
+- `TARGET_DIR` がセットされている: 起動先は担当 repo の主 checkout。`plan pull` の後は `worktree_path`（`$TARGET_DIR/.claude/worktrees/…`）に cd して、その中でだけ作業する
 
 ---
 
@@ -327,9 +327,8 @@ done の結果が分からないときは打ち直してよい。**`--execution 
 
 `mission` フィールドは Worker の所属 mission slug。完了報告時 `plan.sh done` に `--mission <slug>` で渡すこと（active mission が複数あると task_id が衝突する可能性があるため）。
 
-`worktree_path` が null になるのは `target_dir` が非 null の task だけ（TARGET_DIR の checkout で作業する）。crewvia 本体の task
-（`target_dir` が null）では、成功した pull は必ず非 null で実在する worktree を返す（作れなければ上の exit 1）。
-`worktree_path` が null でない場合は専用 worktree が作成済み。タスク作業はその worktree 内で行う（後述）。
+**成功した pull は必ず非 null で実在する worktree を返す**（crewvia 本体の task も `target_dir` が非 null の task も同じ。作れなければ上の exit 1）。
+`worktree_path` は専用 worktree で、タスク作業はその worktree 内で行う（後述）。
 
 idle 時の stderr 例（参考、Worker は内容を解釈しなくて良い）:
 
@@ -386,8 +385,10 @@ if [ "$TASK_TARGET_DIR" = "null" ]; then
   [ -n "$WORKTREE_PATH" ] && [ "$(pwd)" != "$WORKTREE_PATH" ] && \
     echo "WARNING: cwd mismatch (expected worktree: $WORKTREE_PATH, got $(pwd))" >&2
 else
-  # target project を触るタスク。cwd は $TASK_TARGET_DIR のはず
-  [ "$(pwd)" = "$TASK_TARGET_DIR" ] || echo "WARNING: cwd mismatch (expected $TASK_TARGET_DIR, got $(pwd))" >&2
+  # target project を触るタスク。cwd は target repo の中の worktree_path のはず (主 checkout の $TASK_TARGET_DIR ではない)
+  WORKTREE_PATH=$(echo "$TASK_JSON" | jq -r '.worktree_path // empty')
+  [ -n "$WORKTREE_PATH" ] && [ "$(pwd)" != "$WORKTREE_PATH" ] && \
+    echo "WARNING: cwd mismatch (expected worktree: $WORKTREE_PATH, got $(pwd))" >&2
 fi
 ```
 
@@ -644,7 +645,7 @@ requires_approval に該当 → type: improvement でTaskvia /api/log に投稿�
 
 **PR 作成（コード・ドキュメント変更の場合）**:
 
-PR の base は**自分で決めない**。`plan pr-base` が mission の policy（TARGET_DIR の task は従来どおり `main`）から答える。
+PR の base は**自分で決めない**。`plan pr-base` が mission の policy（TARGET_DIR の task は pull が記録した target repo の既定 branch。worktree 無しで走った旧 task だけ従来どおり `main`）から答える。
 `AGENT_NAME` と自分の assignment から task を決めるので、cwd が主 checkout に戻っていても同じ値が出る。
 取れなければ exit 1 になる — **`main` に倒して PR を作らない**。PR を作らず `plan needs-director <id> "<stderr>" --execution <ex-…>` で Director に渡す。
 

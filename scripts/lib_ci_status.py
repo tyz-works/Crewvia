@@ -451,10 +451,27 @@ def gate_verdict(record, *, pr_head, now, scope, config=None, max_age=GATE_MAX_A
 
 #: 結論の出ていない `gate_verdict` の理由 (待てば変わりうる)。`wait_ci_gate.sh` が「引き直す」かの判定に使う**唯一の定義**
 #: (wait 側に語を書き写さない)。`failed` / `no_required_check_config` / 他の `unknown:*` は結論。
-GATE_WAIT_REASONS = frozenset({'running', 'none', 'stale', 'head_mismatch', 'no_required_check', 'unknown:no_record'})
+GATE_WAIT_REASONS = frozenset({'running', 'none', 'stale', 'head_mismatch', 'no_required_check', 'unknown:no_record',
+                               'failed_before_wait'})
 #: 一過性の取得の失敗 (`run_gh` の固定語。`gh_pr_not_found` / `gh_blocked_in_tests` は終端なので含めない)。
 #: `fetch_pr_head` の失敗は `unknown:<語>`、dispatcher の記録の `state=unknown` の `reason` も同じ語。
 _TRANSIENT_GH_RE = re.compile(r'gh_timeout|gh_unavailable|gh_exit_[0-9]+')
+
+
+def reason_for_wait(reason, record, since):
+    """待ち (`wait_ci_gate.sh` が `plan.sh ci-gate --since` で渡す待ち始めの epoch 秒) が始まる**前**に取った `failed` の記録は
+    結論にしない (再実行中は GitHub 側が pending でも記録は 1 回目の failed のまま。結論の出た記録の取り直しは
+    `CONCLUDED_POLL_SECONDS` ごと)。その `failed` を `failed_before_wait` (待つ側の語) に読み替える。
+    待ち始めの後に取り直された記録・`failed` 以外の理由・`since` 無し・読めない値は理由をそのまま返す (結論を増やさない側)。
+    門の判定 (`gate_verdict`) には触れない。"""
+    if reason != 'failed' or since is None or not isinstance(record, dict):
+        return reason
+    observed = record.get('observed_at')
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or not math.isfinite(since):
+        return reason
+    if isinstance(observed, bool) or not isinstance(observed, (int, float)) or not math.isfinite(observed):
+        return reason
+    return 'failed_before_wait' if observed < since else reason
 
 
 def gate_reason_is_waitable(reason):

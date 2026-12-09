@@ -479,6 +479,82 @@ OUT=$(python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "cd ${FAKE
 python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "$FAKE_REPO" --target-dir <<<"x" >/dev/null 2>&1
 [[ $? -ne 0 ]] && pass "--target-dir without value fails (hook fails closed)" || fail "--target-dir without value should fail"
 
+# ---------------------------------------------------------------------------
+# Test 29+ (§17.17): hook 入力 JSON の .cwd (作業ディレクトリ) と cd / -C を追った判定。
+# 主 checkout が cwd のままの素の破壊的 git・二重引用符の "$TARGET_DIR"・相対パス到達を拒否し、
+# 主 checkout を経由して worktree に入る形 (P3-2) は通す。
+# ---------------------------------------------------------------------------
+_bash_payload_cwd() {
+  python3 -c 'import json,sys; print(json.dumps({"tool_name":"Bash","cwd":sys.argv[2],"tool_input":{"command":sys.argv[1]}}))' "$1" "$2"
+}
+_CWD_WT="$FAKE_TARGET_WT"
+_CWD_CV_WT="$FAKE_WORKTREE"
+_run_cwd() { # <command> <cwd> <env...>
+  local c="$1" d="$2"; shift 2
+  _run_hook "$(_bash_payload_cwd "$c" "$d")" "$@"
+}
+echo ""
+echo "--- Test 29: cwd=TARGET_DIR の素の破壊的 git → deny ---"
+for c in 'git checkout -b x' 'git commit -m m' 'git switch main' 'git stash'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=TARGET_DIR: $c" "$EXIT" "$STDOUT"
+done
+echo "--- Test 29b: cwd=crewvia 主 checkout (TARGET_DIR なし) の git checkout -b → deny ---"
+STDOUT=$(_run_cwd 'git checkout -b x' "$FAKE_REPO" "${_worker_env[@]}"); EXIT=$?
+_assert_blocked "cwd=main checkout, no TARGET_DIR" "$EXIT" "$STDOUT"
+echo "--- Test 30: worktree 内から主 checkout に戻る形 → deny (P3-1a・相対パス) ---"
+STDOUT=$(_run_cwd 'cd "$TARGET_DIR" && git checkout -b x' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: cd \"\$TARGET_DIR\" && git checkout -b" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd 'cd ../../.. && git commit -m a' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: cd ../../.. && git commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd "git -C ../../../ commit -m a" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: git -C ../../../ commit" "$EXIT" "$STDOUT"
+echo "--- Test 31: worktree 内の通常作業 → not blocked (最重要) ---"
+for c in 'git checkout -b x' 'git commit -m m' 'git merge origin/main'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=target worktree: $c" "$EXIT" "$STDOUT"
+  STDOUT=$(_run_cwd "$c" "$_CWD_CV_WT" "${_worker_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=crewvia worktree: $c" "$EXIT" "$STDOUT"
+done
+echo "--- Test 32: cwd=TARGET_DIR の読み取り系・plan.sh → not blocked ---"
+for c in 'git status' 'git log -3' 'git fetch origin' 'git diff' './scripts/plan.sh status'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=TARGET_DIR: $c" "$EXIT" "$STDOUT"
+done
+echo "--- Test 33: 主 checkout 経由で worktree に入る形 (P3-2) → not blocked ---"
+STDOUT=$(_run_cwd "cd .claude/worktrees/test-mission/t001-slug && git commit -m m" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=TARGET_DIR: cd .claude/worktrees/.. && git commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd 'cd $TARGET_DIR && cd .claude/worktrees/test-mission/t001-slug && git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cd \$TARGET_DIR && cd .claude/worktrees/.. && git commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd '(cd "$TARGET_DIR" && git status); git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "subshell cd does not leak: (cd \$TARGET_DIR && git status); git commit" "$EXIT" "$STDOUT"
+echo "--- Test 34: 説明文 (引用・ヒアドキュメント) の中の事故コマンド → not blocked ---"
+STDOUT=$(_run_cwd "./scripts/plan.sh done t001 --result-file - <<'X'
+cd \$TARGET_DIR && git checkout -b x は禁止
+git commit
+X" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=TARGET_DIR: heredoc Result mentioning git checkout -b" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd './scripts/plan.sh done t001 "git checkout -b x" --mission m' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=TARGET_DIR: quoted Result mentioning git checkout -b" "$EXIT" "$STDOUT"
+echo "--- Test 35: cwd が anchor の外 / 無い・空 → 従来どおり ---"
+STDOUT=$(_run_cwd 'git checkout -b x' /tmp "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=/tmp: git checkout -b" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd 'git checkout -b x' "" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd empty: plain git checkout -b (string judgement only)" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd 'cd $TARGET_DIR && git checkout -b x' "" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd empty: string judgement still denies cd \$TARGET_DIR && git checkout" "$EXIT" "$STDOUT"
+echo "--- Test 36: cd の行き先が解決できない → 文字列判定の答え (誤爆させない側) ---"
+STDOUT=$(_run_cwd 'cd "$(git rev-parse --show-toplevel)" && git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=worktree: cd \$(git rev-parse --show-toplevel) && git commit" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd 'cd $SOMEWHERE && git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=worktree: cd \$UNKNOWN && git commit (unresolved)" "$EXIT" "$STDOUT"
+echo "--- Test 37: Director・TASK_ID 未解決は cwd が主 checkout でも対象外 ---"
+STDOUT=$(_run_cwd 'git checkout main' "$FAKE_REPO" AGENT_NAME=SomeDirector); EXIT=$?
+_assert_not_blocked "Director cwd=main checkout" "$EXIT" "$STDOUT"
+echo "--- Test 38: --cwd に値が無ければ rc!=0 (hook は fail-closed) ---"
+python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "$FAKE_REPO" --cwd <<<"x" >/dev/null 2>&1
+[[ $? -ne 0 ]] && pass "--cwd without value fails" || fail "--cwd without value should fail"
+
 echo ""
 echo "================================"
 echo "Results: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"

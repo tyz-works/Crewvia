@@ -1286,8 +1286,31 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | Director・TASK_ID 未解決 | 対象外 | hook の入口で先に抜ける（今までどおり） |
 | anchor に `.git` ディレクトリが無い | 効かない側 | t014 と同じ判断 |
 
-**17.17.5 既知の限界（残るもの）**: 変数に代入してから使う形（`R=$X; cd $R && git …`）・`sudo git` / `xargs git` / `bash -c '…'` のように git が先頭の語でない形（文字列判定に倒れ、参照が文字列に無ければ通る。`/usr/bin/git` のようにパスで書いた git は先頭の語なら git として追う = 限界ではない）・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
+**17.17.5 既知の限界（残るもの。§17.18 で `git${IFS}checkout` 系の退行は閉じた）**: 変数に代入してから使う形（`R=$X; cd $R && git …`）・`sudo git` / `xargs git` / `bash -c '…'` のように git が先頭の語でない形（文字列判定に倒れ、参照が文字列に無ければ通る。`/usr/bin/git` のようにパスで書いた git は先頭の語なら git として追う = 限界ではない）・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
 
 **17.17.6 `.cwd` の実測について（注意）**: Claude Code の PreToolUse の入力 JSON の共通欄に `cwd` がある（公式の hook 仕様）。ただし「前の Bash 呼び出しの `cd` を反映するか」の**実測は、この実装の Worker 環境では取れなかった**（hook の stdin を写すための入れ子の `claude -p` が auto mode に拒否された）。反映しない（セッション起動時の cwd のまま）場合、worktree に cd 済みの Worker の素の `git commit` が **誤拒否**される（cwd=主 checkout に見えるため）。**merge 前に人が 1 回実測すること**: 一時 settings の `PreToolUse` で stdin を `tee` する hook を足し、`pwd` → `cd sub` → `pwd` の 3 回の Bash 呼び出しで `.cwd` が `sub` に変わることを確かめる。変わらなければこの PR は merge せず、`--cwd` を渡す行（`_MRG_CWD_ARGS`）だけ外せば従来の挙動に戻る（lib は cwd 無しで今までどおり）。
 
 **17.17.7 戻し方**: PR revert → `scripts/sync-main-checkout.sh`（hook は呼び出しのたびに読まれるので restart 不要）。cwd だけ止めるなら hook の `_MRG_CWD_ARGS` を空にする（lib は `--cwd` 無しで §17.16 と同じ文字列判定 + 絶対パス / 知っている変数の cd 追跡）。
+
+### 17.18 cwd 評価器の OK は「全部の git を解釈できたとき」だけ (20261209-git-guard-cwd-ifs t001)
+
+**退行**: §17.17 (#468) の評価器は語を空白で割るので、cwd=W で `cd $TARGET_DIR && git${IFS}checkout -b x` の `git${IFS}checkout` が 1 語になり git として数えられない (handled=0 == all=0)。OK を確定させ、文字列判定の DENY (26e95a0 では DENY) を上書きしていた。
+
+**不変条件**: 評価器が OK で文字列判定の DENY を上書きしてよいのは、コマンド中のすべての git を解釈できたときだけ。先頭の語が git と数えられないのに、**引用符の外**に `\bgit\b` を含むなら UNCERTAIN (文字列判定に任せる)。引用符の中身と既知の変数の展開結果は数えない (説明文・パス名を誤爆させない)。先頭の語だけ見るので、`cd .../t001-git-foo && git commit` のような引数中の git は UNCERTAIN にならない。
+
+**26e95a0 (旧) vs #468 vs 修正後 の比較** (cwd=W / T / 無し の 3 通りとも同じ。抜粋。「旧=DENY かつ #468=OK」が退行):
+
+| 入力 | 旧 | #468 | 修正後 |
+|---|---|---|---|
+| `cd $TARGET_DIR && git${IFS}checkout -b x` | DENY | OK | DENY |
+| `… git$IFS checkout -b x` | DENY | OK | DENY |
+| `… git$'\x20'checkout -b x` | DENY | OK | DENY |
+| `… {git,checkout,-b,x}` | DENY | OK | DENY |
+| `… ${G:-git} checkout -b x` | DENY | OK | DENY |
+| `… git$(echo) checkout -b x` | DENY | OK | DENY |
+| `… /usr/bin/git${IFS}checkout x` | DENY | OK | DENY |
+| `… git<TAB>checkout -b x` | DENY | DENY | DENY |
+| `… g?t checkout` / `git;checkout` / `bash -c "git …"` / `alias` | OK | OK | OK (旧も見逃し・退行ではない) |
+| `cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit` | DENY | OK | OK (P3-2 の意図した解消) |
+
+他に「旧=DENY かつ #468=OK」になる形は上の P3-2 の 1 件だけ (これは仕様)。`git${IFS}checkout` 系は全部この修正で閉じた。テスト: `scripts/test_main_repo_git_guard.sh` Test 39 / 39b。

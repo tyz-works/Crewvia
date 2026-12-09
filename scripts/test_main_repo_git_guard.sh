@@ -561,6 +561,25 @@ _assert_not_blocked "Director cwd=main checkout" "$EXIT" "$STDOUT"
 echo "--- Test 37b: GIT_DIR= / GIT_WORK_TREE= を使う形は評価器が OK で上書きしない (文字列判定の答えのまま) ---"
 STDOUT=$(_run_cwd 'cd $TARGET_DIR && GIT_WORK_TREE=$PWD git checkout -b x' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
 _assert_blocked "GIT_WORK_TREE with string-judged main checkout ref stays denied" "$EXIT" "$STDOUT"
+echo "--- Test 39 (§17.18): 評価器が git と数えられない語では OK を確定させない (git\${IFS}checkout の退行) ---"
+for c in 'cd $TARGET_DIR && git${IFS}checkout -b x' 'cd $TARGET_DIR && git$IFS checkout -b x' \
+         "cd \$TARGET_DIR && git\$'\\x20'checkout -b x" 'cd $TARGET_DIR && {git,checkout,-b,x}' \
+         'cd $TARGET_DIR && ${G:-git} checkout -b x' 'cd $TARGET_DIR && git$(echo) checkout -b x' \
+         'cd $TARGET_DIR && git${IFS}commit -m x' 'cd $TARGET_DIR && /usr/bin/git${IFS}checkout x'; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39b: 説明文・パス名の git は誤爆させない (UNCERTAIN → 文字列判定でも OK) ---"
+for c in 'git commit -m "fix git checkout handling"' '/usr/bin/git commit -m m' \
+         'cd .claude/worktrees/m/t && git commit -m m' 'cat notes/git.md && git status' \
+         'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=TARGET_DIR: cd .claude/worktrees/m/t && git commit" "$EXIT" "$STDOUT"
 echo "--- Test 38: --cwd に値が無ければ rc!=0 (hook は fail-closed) ---"
 python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "$FAKE_REPO" --cwd <<<"x" >/dev/null 2>&1
 [[ $? -ne 0 ]] && pass "--cwd without value fails" || fail "--cwd without value should fail"

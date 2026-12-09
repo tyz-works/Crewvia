@@ -243,6 +243,12 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
 # 3 値: DENY / OK (全部解決でき anchor の外) / UNCERTAIN (解決できない・解釈しきれない)。
 # UNCERTAIN は従来の文字列判定に任せる (= 今までと同じ答え。cwd が無い・cd の行き先が変数・
 # コマンド置換のときは今までと変わらない)。
+#
+# §17.18 (20261209-git-guard-cwd-ifs): この評価器が OK で文字列判定の DENY を上書きしてよいのは、
+# コマンド中のすべての git の呼び出しを解釈できたときだけ。先頭の語が git と数えられないのに、
+# 引用符の外に裸の `git` を含む (`git${IFS}checkout`・`{git,checkout}`・`${G:-git}`・
+# `git$'\x20'checkout`・`git$(echo)`) なら UNCERTAIN (= 文字列判定に任せる)。引用符の中身
+# (説明文) とパス名の中の git (先頭の語でない) は数えないので、誤爆は増えない。
 # ---------------------------------------------------------------------------
 _DESTRUCTIVE_SUBCOMMANDS = frozenset(
     {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash"})
@@ -255,6 +261,12 @@ _VAR_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*
 OK_ = "OK"
 DENY_ = "DENY"
 UNCERTAIN_ = "UNCERTAIN"
+
+
+class _Word(str):
+    """語の本文 (str)。`bare` = 引用符の外に書かれた部分 (引用符の中身・既知の変数の展開結果は 'Q' に置換)。
+    評価器が git として数えなかった語に、裸の git が潜んでいないかを見るのに使う (§17.18)。"""
+    bare = ''
 
 
 class _Parsed:
@@ -290,15 +302,18 @@ def _tokenize(command, known):
     parsed = _Parsed()
     words = []        # 現在の segment の語
     buf = None        # 現在の語 (None = 語の途中でない)
+    bare = ''         # 現在の語の「引用符の外」の部分 (引用された所は 'Q')
     res = True        # 現在の語が解決済みか
     pending_heredocs = []
     i, n = 0, len(command)
 
     def end_word():
-        nonlocal buf, res
+        nonlocal buf, bare, res
         if buf is not None:
-            words.append((buf, res))
-        buf, res = None, True
+            w = _Word(buf)
+            w.bare = bare
+            words.append((w, res))
+        buf, bare, res = None, '', True
 
     def end_seg():
         nonlocal words
@@ -307,9 +322,11 @@ def _tokenize(command, known):
             parsed.tokens.append(('seg', words))
         words = []
 
-    def add(text, ok=True):
-        nonlocal buf, res
+    def add(text, ok=True, bare_text=None):
+        # bare_text: 引用符の外に書かれた生の文字列 (None なら text 全部が裸。引用符の中身は 'Q' を渡す)
+        nonlocal buf, bare, res
         buf = (buf or '') + text
+        bare += text if bare_text is None else bare_text
         if not ok:
             res = False
 
@@ -338,7 +355,7 @@ def _tokenize(command, known):
             j = command.find("'", i + 1)
             if j < 0:
                 parsed.ok = False; break
-            add(command[i + 1:j]); i = j + 1
+            add(command[i + 1:j], bare_text='Q'); i = j + 1
             if buf is None:
                 buf = ''
         elif ch == '"':
@@ -364,7 +381,7 @@ def _tokenize(command, known):
             if j >= n:
                 parsed.ok = False; break
             text, ok = _expand(''.join(seg), known)
-            add(text, ok)
+            add(text, ok, bare_text='Q')
             if buf is None:
                 buf = ''
             i = j + 1
@@ -384,7 +401,7 @@ def _tokenize(command, known):
                 m = _VAR_RE.match(command, i)
                 if m:
                     text, ok = _expand(m.group(0), known)
-                    add(text, ok); i = m.end()
+                    add(text, ok, bare_text=None if not ok else 'Q'); i = m.end()
                 else:
                     add('$', ok=False); i += 1
         elif ch == '`':
@@ -534,6 +551,7 @@ def evaluate_by_cwd(command, anchors, cwd, known):
     handled_git = 0
     all_git = 0
     uncertain = False
+    stray_git = False
     for tok in parsed.tokens:
         if tok[0] == 'push':
             stack.append(cur); continue
@@ -550,6 +568,10 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             continue
         head = words[k][0]
         args = words[k + 1:]
+        # 先頭の語が git として数えられないのに、引用符の外に裸の `git` を含む (`git${IFS}checkout`・
+        # `{git,checkout}`・`git$'\x20'checkout` 等) = 評価器が解釈できていない git。OK を確定させない (§17.18)。
+        if not _is_git_word(head) and re.search(r'\bgit\b', getattr(words[k][0], 'bare', '')):
+            stray_git = True
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -568,7 +590,7 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 uncertain = True
             elif _in_main_checkout(eff, anchors):
                 return DENY_
-    if uncertain or handled_git != all_git:
+    if uncertain or stray_git or handled_git != all_git:
         return UNCERTAIN_
     return OK_
 

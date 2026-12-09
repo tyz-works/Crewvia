@@ -1260,7 +1260,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 - hook (`pre-tool-use.sh`) は入力 JSON の `.cwd` を `jq` で取り、あれば `lib_main_repo_git_guard.py --cwd <abs>` に渡す（無い・空なら付けない。hook プロセスの `$(pwd)` は使わない）。`--cwd` に値が無ければ rc 2（hook は fail-closed）。
 - lib は `evaluate_by_cwd()` を追加した。コマンドを引用符・ヒアドキュメント・`( )` を意識した語に割り（`$VAR` / `${VAR}` は `TARGET_DIR` / `CREWVIA_REPO_ROOT` / `CREWVIA_REPO` だけ展開。二重引用符の中も展開）、`cd` / `pushd` / `git -C` / `--git-dir` / `--work-tree` で「その git が走るディレクトリ」を追う。破壊的な git（`DESTRUCTIVE_VERB_RE` と同じ動詞の集合: checkout / switch / reset / merge / rebase / commit / clean / stash / `branch -D` / `worktree add`）の実効ディレクトリ（realpath）が anchor（crewvia の主 checkout・`--target-dir` があればその主 checkout）の配下で、かつ `<anchor>/.claude/worktrees/` の外なら DENY。
 - 結果は 3 値: **DENY**（確定）/ **OK**（破壊的な git が全部解決でき、どれも主 checkout の外。文字列判定の誤爆を上書きして OK にする）/ **UNCERTAIN**（従来の文字列判定の答えをそのまま使う）。
-- UNCERTAIN になる条件: 破壊的 git の実効ディレクトリが決まらない（`.cwd` が無く cd も無い・cd の行き先が知らない変数 / コマンド置換 / `cd -`）・引用符が閉じない・コマンド置換の中に `git` がある・`git` が先頭の語でない形（`sudo git` / `xargs git` 等。数が合わない）。
+- UNCERTAIN になる条件: 破壊的 git の実効ディレクトリが決まらない（`.cwd` が無く cd も無い・cd の行き先が知らない変数 / コマンド置換 / `cd -`）・引用符が閉じない・コマンド置換の中に `git` がある・`git` が先頭の語でない形（`sudo git` / `xargs git` 等。数が合わない）。「git かどうか」は語の basename で見る（`git` そのもの、または `/` を含み basename が `git` の語 = `/usr/bin/git` / `./git`）。先頭の語の数え（handled）と全体の数え（all）の両方が同じ判定 `_is_git_word` を使う（片方だけ文字どおりの `git` で数えると `cd $TARGET_DIR && /usr/bin/git checkout -b x` が数の一致で OK になり、文字列判定の DENY から退行した。t002 の P2・Test 30b）。
 
 **17.17.2 解決できないときの向き（決定）**: **文字列判定に倒す = 今までと同じ答え**。誤爆の評価: UNCERTAIN を DENY にすると `cd "$(git rev-parse --show-toplevel)" && git commit`（worktree での正当な作業）まで止まり、Worker が一切作業できなくなる（§17.6 の最重要の誤爆）。OK に倒しても、新たに増える見逃しは「cd の行き先を変数・置換で隠す」形だけで、それは文字列判定が元から見逃していた形（今回の改善で悪化はしない）。事故 A は意図せず起きるものなので、素の形（cwd が主 checkout・相対 cd・引用符）を確実に止めるほうを優先した。
 
@@ -1286,7 +1286,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | Director・TASK_ID 未解決 | 対象外 | hook の入口で先に抜ける（今までどおり） |
 | anchor に `.git` ディレクトリが無い | 効かない側 | t014 と同じ判断 |
 
-**17.17.5 既知の限界（残るもの）**: 変数に代入してから使う形（`R=$X; cd $R && git …`）・`sudo git` / `xargs git` / `bash -c '…'` のように git が先頭の語でない形（文字列判定に倒れ、参照が文字列に無ければ通る）・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
+**17.17.5 既知の限界（残るもの）**: 変数に代入してから使う形（`R=$X; cd $R && git …`）・`sudo git` / `xargs git` / `bash -c '…'` のように git が先頭の語でない形（文字列判定に倒れ、参照が文字列に無ければ通る。`/usr/bin/git` のようにパスで書いた git は先頭の語なら git として追う = 限界ではない）・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
 
 **17.17.6 `.cwd` の実測について（注意）**: Claude Code の PreToolUse の入力 JSON の共通欄に `cwd` がある（公式の hook 仕様）。ただし「前の Bash 呼び出しの `cd` を反映するか」の**実測は、この実装の Worker 環境では取れなかった**（hook の stdin を写すための入れ子の `claude -p` が auto mode に拒否された）。反映しない（セッション起動時の cwd のまま）場合、worktree に cd 済みの Worker の素の `git commit` が **誤拒否**される（cwd=主 checkout に見えるため）。**merge 前に人が 1 回実測すること**: 一時 settings の `PreToolUse` で stdin を `tee` する hook を足し、`pwd` → `cd sub` → `pwd` の 3 回の Bash 呼び出しで `.cwd` が `sub` に変わることを確かめる。変わらなければこの PR は merge せず、`--cwd` を渡す行（`_MRG_CWD_ARGS`）だけ外せば従来の挙動に戻る（lib は cwd 無しで今までどおり）。
 

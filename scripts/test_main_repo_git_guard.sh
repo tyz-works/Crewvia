@@ -509,6 +509,13 @@ STDOUT=$(_run_cwd 'cd ../../.. && git commit -m a' "$_CWD_WT" "${_target_env[@]}
 _assert_blocked "cwd=worktree: cd ../../.. && git commit" "$EXIT" "$STDOUT"
 STDOUT=$(_run_cwd "git -C ../../../ commit -m a" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
 _assert_blocked "cwd=worktree: git -C ../../../ commit" "$EXIT" "$STDOUT"
+echo "--- Test 30b: パスで書いた git (/usr/bin/git) も git として数える (main からの退行を防ぐ) ---"
+STDOUT=$(_run_cwd 'cd $TARGET_DIR && /usr/bin/git checkout -b x' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: cd \$TARGET_DIR && /usr/bin/git checkout -b" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd '/usr/bin/git checkout -b x' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=TARGET_DIR: /usr/bin/git checkout -b" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd '/usr/bin/git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=worktree: /usr/bin/git commit" "$EXIT" "$STDOUT"
 echo "--- Test 31: worktree 内の通常作業 → not blocked (最重要) ---"
 for c in 'git checkout -b x' 'git commit -m m' 'git merge origin/main'; do
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?

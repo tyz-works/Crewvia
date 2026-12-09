@@ -103,7 +103,7 @@ git 側は `-C` までの任意文字列で緩めるのではなく、cd/pushd �
 t001 (§17.17): `--cwd <abs>` (stdin 形のみ) を渡すと、コマンドを語に割って cd / pushd / git -C /
 --git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で .claude/worktrees/ の外なら
 DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上書き)。解決できないとき (知らない変数・
-コマンド置換・.cwd 無し・git が先頭の語でない) は従来の文字列判定の答え。
+コマンド置換・.cwd 無し・git が先頭の語でない。`/usr/bin/git` のような basename が git の語は git として数える) は従来の文字列判定の答え。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -500,6 +500,11 @@ def _git_effective_dir(words, cur):
     return sub, rest, eff
 
 
+def _is_git_word(word):
+    """`git` か、パスで書いた git (`/usr/bin/git` / `./git`) なら True。"""
+    return word == 'git' or ('/' in word and os.path.basename(word) == 'git')
+
+
 def _is_destructive(sub, rest):
     if sub in _DESTRUCTIVE_SUBCOMMANDS:
         return True
@@ -536,7 +541,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             cur = stack.pop() if stack else None
             continue
         words = tok[1]
-        all_git += sum(1 for w, _ in words if w == 'git')
+        # `/usr/bin/git` のようにパスで書いた git も git として数える (先頭の語の basename)。
+        all_git += sum(1 for w, _ in words if _is_git_word(w))
         k = 0
         while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
             k += 1
@@ -553,7 +559,7 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 cur = _abs(t, cur) if (ok and t != '-') else None
         elif head == 'popd':
             cur = None
-        elif head == 'git':
+        elif _is_git_word(head):
             handled_git += 1
             sub, rest, eff = _git_effective_dir(args, cur)
             if not _is_destructive(sub, rest):

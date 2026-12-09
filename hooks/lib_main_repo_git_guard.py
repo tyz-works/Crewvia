@@ -515,6 +515,10 @@ def evaluate_by_cwd(command, anchors, cwd, known):
     parsed = _tokenize(command, known)
     if not parsed.ok:
         return UNCERTAIN_
+    # git の対象を env で変える形 (GIT_DIR= / GIT_WORK_TREE= / GIT_INDEX_FILE= の代入・export) は追わない。
+    # 評価器の「実効ディレクトリ」と git の本当の対象がずれるので、OK で文字列判定を上書きしない。
+    if re.search(r'\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)\b', command):
+        return UNCERTAIN_
     # コマンド置換 ($(...) / バッククォート) の中の git はこの評価器では追わない。従来の文字列判定
     # (置換があればクォートを剥がさず元の文字列で見る = 検出漏れより誤検知) に任せる。
     if _has_command_substitution_outside_single_quotes(command) \

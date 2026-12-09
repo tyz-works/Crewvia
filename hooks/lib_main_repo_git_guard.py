@@ -101,7 +101,7 @@ git 側は `-C` までの任意文字列で緩めるのではなく、cd/pushd �
 する新規の P1 型退行を避けるため (詳細は _OPERAND_PREFIX_RE のコメント参照)。
 
 t001 (§17.17): `--cwd <abs>` (stdin 形のみ) を渡すと、コマンドを語に割って cd / pushd / git -C /
---git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で .claude/worktrees/ の外なら
+--git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で linked worktree の外 (§17.20) なら
 DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上書き)。解決できないとき (知らない変数・
 コマンド置換・.cwd 無し) は従来の文字列判定の答え。
 §17.18: 評価器の OK が文字列判定を上書きするのは、コマンド全体が許可リストの「素直な形」(`_is_plain`) のときだけ。
@@ -111,6 +111,10 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 §17.19 (t003): 素直な形でも OK にするのは、(1) cd が確実に効いた (`_cd_surely_effective`: 最後の git より前に || が無い・
 最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
 みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
+§17.20 (F-1): 「主 checkout の外 (= worktree の中)」は _is_linked_worktree_under の 1 か所で決める。その位置から上に
+たどって最初の .git が `gitdir: ` で始まるファイルで、`<anchor>/.claude/worktrees/` の下にあるときだけ外。パスの文字列
+(`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
+主 checkout を使う)。言えなければ主 checkout (DENY の側)。cd の行き先がディレクトリとして無ければ位置を変えない。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -245,7 +249,7 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
 # 無い素の `git checkout -b x` (作業ディレクトリが主 checkout のまま) を見逃し、
 # `cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit` (正当) を誤爆した。
 # ここではコマンドを引用符を意識して語に割り、cd / pushd / git -C / --git-dir / --work-tree で
-# 実効ディレクトリを追い、破壊的な git が anchor の配下で `.claude/worktrees/` の外で走るなら拒否する。
+# 実効ディレクトリを追い、破壊的な git が anchor の配下で linked worktree の外 (§17.20: _is_linked_worktree_under) で走るなら拒否する。
 #
 # 3 値: DENY / OK (全部解決でき anchor の外) / UNCERTAIN (解決できない・解釈しきれない)。
 # UNCERTAIN は従来の文字列判定に任せる (= 今までと同じ答え。cwd が無い・cd の行き先が変数・
@@ -460,12 +464,43 @@ def _abs(path, cur):
     return os.path.realpath(path)
 
 
+def _is_linked_worktree_under(rp, anchor):
+    """t001 (20261209-git-guard-worktree-root / §17.20): rp で git が使うのが anchor の `.claude/worktrees` の下の
+    linked worktree だと言えるときだけ True。
+
+    rp から上へたどって最初に見つかる `.git` が「`gitdir:` で始まるファイル」で、それを持つディレクトリが
+    `<anchor>/.claude/worktrees/` の下 (それ自体は含まない) にあること。走査は anchor の手前で打ち切る
+    (anchor の `.git` は主 checkout のもの。ファイルシステムの root までは行かない)。rp が存在しない・
+    ディレクトリでない・`.git` が読めない・ディレクトリ (入れ子の clone) なら「言えない」= False。
+    パスの文字列 (`.claude/worktrees/` で始まるか) だけでは決めない: worktree の root でない場所
+    (`.claude/worktrees` そのもの・`<mission>` の中間・worktree を消した後の残り) では git は親をたどって
+    主 checkout を見つける。"""
+    wt = anchor + '/.claude/worktrees'
+    if not rp.startswith(wt + '/') or not os.path.isdir(rp):
+        return False
+    d = rp
+    while d != anchor and d.startswith(anchor + '/'):
+        dotgit = d + '/.git'
+        if os.path.lexists(dotgit):
+            if not d.startswith(wt + '/') or os.path.islink(dotgit) or not os.path.isfile(dotgit):
+                return False
+            try:
+                with open(dotgit, 'rb') as f:
+                    head = f.read(8)
+            except OSError:
+                return False
+            return head == b'gitdir: '
+        d = os.path.dirname(d)
+    return False
+
+
 def _in_main_checkout(path, anchors):
+    """path で動く git が anchor (主 checkout) のどれかに当たるか。「外 (= worktree の中)」とみなすのは
+    _is_linked_worktree_under が言えるときだけ (それ以外の anchor の配下は全部主 checkout = DENY の側)。"""
     rp = os.path.realpath(path)
     for a in anchors:
         if rp == a or rp.startswith(a + '/'):
-            wt = a + '/.claude/worktrees'
-            if rp == wt or rp.startswith(wt + '/'):
+            if _is_linked_worktree_under(rp, a):
                 continue
             return True
     return False
@@ -791,7 +826,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 cur = _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
             else:
                 t, ok = pos[0]
-                cur = _abs(t, cur) if (ok and t != '-') else None
+                nxt = _abs(t, cur) if (ok and t != '-') else None
+                # §17.20: 行き先がディレクトリとして無ければ cd は失敗し、位置は変わらない (`&&` なら後続は動かず、
+                # `;` なら元の位置で動く)。存在しない行き先を「その場所」として worktree か判定しない。
+                if nxt is None or os.path.isdir(nxt):
+                    cur = nxt
         elif head == 'popd':
             cur = None
         elif _is_git_word(head):

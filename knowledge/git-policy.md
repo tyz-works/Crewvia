@@ -1258,7 +1258,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 **17.17.1 設計**
 
 - hook (`pre-tool-use.sh`) は入力 JSON の `.cwd` を `jq` で取り、あれば `lib_main_repo_git_guard.py --cwd <abs>` に渡す（無い・空なら付けない。hook プロセスの `$(pwd)` は使わない）。`--cwd` に値が無ければ rc 2（hook は fail-closed）。
-- lib は `evaluate_by_cwd()` を追加した。コマンドを引用符・ヒアドキュメント・`( )` を意識した語に割り（`$VAR` / `${VAR}` は `TARGET_DIR` / `CREWVIA_REPO_ROOT` / `CREWVIA_REPO` だけ展開。二重引用符の中も展開）、`cd` / `pushd` / `git -C` / `--git-dir` / `--work-tree` で「その git が走るディレクトリ」を追う。破壊的な git（`DESTRUCTIVE_VERB_RE` と同じ動詞の集合: checkout / switch / reset / merge / rebase / commit / clean / stash / `branch -D` / `worktree add`）の実効ディレクトリ（realpath）が anchor（crewvia の主 checkout・`--target-dir` があればその主 checkout）の配下で、かつ `<anchor>/.claude/worktrees/` の外なら DENY。
+- lib は `evaluate_by_cwd()` を追加した。コマンドを引用符・ヒアドキュメント・`( )` を意識した語に割り（`$VAR` / `${VAR}` は `TARGET_DIR` / `CREWVIA_REPO_ROOT` / `CREWVIA_REPO` だけ展開。二重引用符の中も展開）、`cd` / `pushd` / `git -C` / `--git-dir` / `--work-tree` で「その git が走るディレクトリ」を追う。破壊的な git（`DESTRUCTIVE_VERB_RE` と同じ動詞の集合: checkout / switch / reset / merge / rebase / commit / clean / stash / `branch -D` / `worktree add`）の実効ディレクトリ（realpath）が anchor（crewvia の主 checkout・`--target-dir` があればその主 checkout）の配下で、かつ `<anchor>/.claude/worktrees/` の外なら DENY。（§17.20 で更新: 「外」= その位置から上にたどって最初の `.git` が `gitdir:` のファイルで `<anchor>/.claude/worktrees/` の下にあるときだけ。パスの文字列では決めない）
 - 結果は 3 値: **DENY**（確定）/ **OK**（破壊的な git が全部解決でき、どれも主 checkout の外。文字列判定の誤爆を上書きして OK にする）/ **UNCERTAIN**（従来の文字列判定の答えをそのまま使う）。
 - UNCERTAIN になる条件: 破壊的 git の実効ディレクトリが決まらない（`.cwd` が無く cd も無い・cd の行き先が知らない変数 / コマンド置換 / `cd -`）・引用符が閉じない・コマンド置換の中に `git` がある。§17.18 から、破壊的な git が全部解決できても、コマンド全体が許可リストの素直な形でなければ UNCERTAIN（`sudo git` / `xargs git` / `git${IFS}checkout` 等）。「git かどうか」は語の basename で見る（`git` そのもの、または `/` を含み basename が `git` の語 = `/usr/bin/git` / `./git`）。（#468 は先頭の語の数と全体の数の一致も見ていたが、§17.18 で許可リストに置き換えて消した。Test 30b の `cd $TARGET_DIR && /usr/bin/git checkout -b x` は評価器が git として追って DENY）。
 
@@ -1286,7 +1286,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | Director・TASK_ID 未解決 | 対象外 | hook の入口で先に抜ける（今までどおり） |
 | anchor に `.git` ディレクトリが無い | 効かない側 | t014 と同じ判断 |
 
-**17.17.5 既知の限界（残るもの。§17.18 の許可リストで `git${IFS}checkout` 系の退行、§17.19 で cd の効き方と動詞の集合の食い違い (#468 からの穴) を閉じた）**: 評価器が OK を確定させるのは §17.18 の素直な形で、かつ §17.19 の 2 条件 (cd が確実に効いた・文字列判定が破壊的とみなす git を全部確かめた) を満たすときだけで、それ以外は文字列判定 (26e95a0 と同じ答え) に倒れる。だから残る見逃しは文字列判定が元から見逃していた形だけ: 変数に代入してから使う形（`R=$X; cd $R && git …`）・引用符でつないだ git（`"g"it`）・glob（`g?t`）・変数経由（`$G`）・前の Bash 呼び出しで書いたスクリプトの実行・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
+**17.17.5 既知の限界（残るもの。§17.18 の許可リストで `git${IFS}checkout` 系の退行、§17.19 で cd の効き方と動詞の集合の食い違い (#468 からの穴) を閉じた）**: 評価器が OK を確定させるのは §17.18 の素直な形で、かつ §17.19 の 2 条件 (cd が確実に効いた・文字列判定が破壊的とみなす git を全部確かめた) を満たすときだけで、それ以外は文字列判定 (26e95a0 と同じ答え) に倒れる。だから残る見逃しは文字列判定が元から見逃していた形だけ: 変数に代入してから使う形（`R=$X; cd $R && git …`）・引用符でつないだ git（`"g"it`）・glob（`g?t`）・変数経由（`$G`）・前の Bash 呼び出しで書いたスクリプトの実行・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。（`.claude/worktrees` の中の worktree の root でない場所 (中間ディレクトリ・消した後の残り・`W/..`) を「外」とみなしていた F-1 は §17.20 で閉じた。）一次防御は worker.md の手順（`worktree_path` で作業）のまま。
 
 **17.17.6 `.cwd` の実測について（注意）**: Claude Code の PreToolUse の入力 JSON の共通欄に `cwd` がある（公式の hook 仕様）。ただし「前の Bash 呼び出しの `cd` を反映するか」の**実測は、この実装の Worker 環境では取れなかった**（hook の stdin を写すための入れ子の `claude -p` が auto mode に拒否された）。反映しない（セッション起動時の cwd のまま）場合、worktree に cd 済みの Worker の素の `git commit` が **誤拒否**される（cwd=主 checkout に見えるため）。**merge 前に人が 1 回実測すること**: 一時 settings の `PreToolUse` で stdin を `tee` する hook を足し、`pwd` → `cd sub` → `pwd` の 3 回の Bash 呼び出しで `.cwd` が `sub` に変わることを確かめる。変わらなければこの PR は merge せず、`--cwd` を渡す行（`_MRG_CWD_ARGS`）だけ外せば従来の挙動に戻る（lib は cwd 無しで今までどおり）。
 
@@ -1333,7 +1333,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` Test 39e (P1-a / P1-b / P2 / `''git` / `command git${IFS}` / `git -c` 別名 / plan.sh のヒアドキュメントの中の置換。それぞれ cwd 3 通り) と Test 39f (誤爆しない形)。赤の確認: lib を 8bba848 の版に入れ替えると 186 passed / 51 failed。
 
-**17.18.1 既知の限界**: (#469 の時点では「素直な形なら評価器の追跡は正しい」という前提が `||`・パイプ・失敗する cd と、動詞の集合の食い違いで崩れていた。§17.19 で閉じた。) 許可リストは評価器の OK を絞るだけで、文字列判定が元から見逃す形 (`g?t` / `"g"it` / `G=git; $G` / 変数への代入経由 / 前の Bash 呼び出しで書いたスクリプトの実行) は 26e95a0 と同じく見逃す (退行ではない)。素直でない worktree の作業 (`env git commit` 等) は文字列判定に倒れる。参照 (`cd $TARGET_DIR` 等) が文字列に無ければ今までどおり OK。
+**17.18.1 既知の限界**: (#469 の時点では「素直な形なら評価器の追跡は正しい」という前提が `||`・パイプ・失敗する cd と、動詞の集合の食い違いで崩れていた。§17.19 で閉じた。) 許可リストは評価器の OK を絞るだけで、文字列判定が元から見逃す形 (`g?t` / `"g"it` / `G=git; $G` / 変数への代入経由 / 前の Bash 呼び出しで書いたスクリプトの実行) は 26e95a0 と同じく見逃す (退行ではない)。素直でない worktree の作業 (`env git commit` 等) は文字列判定に倒れる。参照 (`cd $TARGET_DIR` 等) が文字列に無ければ今までどおり OK。（「主 checkout の外」の判定がパスの文字列だった F-1 は §17.20。）
 
 ### 17.19 cwd 評価器: cd が効いたかの確認と「破壊的」の集合を文字列判定に揃える (20261209-git-guard-cwd-ifs t003)
 
@@ -1353,4 +1353,25 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 **テスト**: `scripts/test_main_repo_git_guard.sh` Test 39g (P1-1 の 9 形)・39h (P1-2 の 6 形)。どちらも cwd 3 通りで DENY。39i (worktree の日常の形・#468 で意図した形が OK のまま)。赤の確認: lib を 80d0945 に入れ替えると 249 passed / 45 failed (39g・39h の 15 形 × cwd 3)。
 
 **残るもの**: 素の `git pull` (動詞を含まない) は旧も今も OK (P3-3。範囲外)。cd の相対の行き先は `CDPATH` を考えない (既存)。
+
+### 17.20 cwd 評価器: worktree の中かどうかを `.git` ファイルで決める (F-1。20261209-git-guard-worktree-root t001)
+
+**穴** (#469 のレビュー F-1。旧 26e95a0 = DENY・#469 / #470 (e61bbb3) = OK): `_in_main_checkout` は anchor の `.claude/worktrees` の下を全部「主 checkout の外」とみなしていた。しかし worktree の root でない場所 (`.claude/worktrees` そのもの・`.claude/worktrees/<mission>`・worktree を消した後に残ったディレクトリ) では git は親をたどって主 checkout を見つける。`cd $TARGET_DIR && cd .claude/worktrees/m/t/.. && git checkout -b x`・`cd $TARGET_DIR && cd .claude/worktrees/m/gone && git checkout -b x` (gone は `.git` の無い残り)・`cd $TARGET_DIR && git -C .claude/worktrees checkout -b x`・`cd $TARGET_DIR && cd .claude/worktrees/m/t && cd -P .. && git checkout -b x` が OK になった。cwd がそういう場所のときの素の git も同じ。
+
+**実装**:
+1. **判定は `_is_linked_worktree_under(rp, anchor)` の 1 か所** (`_in_main_checkout` だけが呼ぶ): rp が `<anchor>/.claude/worktrees/` の下のディレクトリで、そこから上へたどって最初に見つかる `.git` が「`gitdir: ` で始まる通常ファイル」(symlink は不可) で、それを持つディレクトリが `<anchor>/.claude/worktrees/` の下 (それ自体は含まない) にあるときだけ「外 (= linked worktree の中)」。それ以外の anchor の配下は全部主 checkout。パスの文字列 (`.claude/worktrees/` で始まるか) だけで外とみなす判定は残していない。worktree の下のサブディレクトリ (W/scripts) も上にたどって W の `.git` に当たるので外。
+2. **走査は anchor の手前で打ち切る** (anchor の `.git` は主 checkout のもの。ファイルシステムの root までは行かない)。1 回の判定で `lstat` は深さ分 (通常 2〜4 回) と `.git` の先頭 8 バイトの読み 1 回。
+3. **言えないときは主 checkout (= DENY の側)。UNCERTAIN にしない**。理由 (誤爆の側の比較): UNCERTAIN は文字列判定に倒れるが、この穴の形は cwd が中間ディレクトリのときの素の git や `cd .claude/worktrees/m/gone && git …` のように**文字列に参照が無い**ので、文字列判定は OK を返す = 穴が残る。DENY にしたときの誤爆は「その位置で git が linked worktree を使わない」場合だけで、それは定義から主 checkout で動く (本物の事故) か、位置が存在しなくて git / cd が失敗する (実害なし) かのどちらか。`.claude/worktrees` の下に置いた入れ子の clone (`.git` がディレクトリ) も主 checkout 扱いになるが、crewvia はそこに clone を置かない。
+4. **存在しない cd の行き先** (評価器の cd の追跡): 行き先がディレクトリとして無ければ cd は失敗するので**位置を変えない** (`&&` なら後続は動かない・`;` なら元の位置で動く)。存在しない場所そのものを worktree か判定しない (`git -C <存在しない>` は「言えない」= 主 checkout)。これで `cwd=W` の `cd .claude/worktrees/m/t && git commit` (W の中には無い = cd が失敗する) は W のまま OK、`cwd=T` の `cd .claude/worktrees/m/nonexistent; git checkout -b x` は T で DENY。
+5. fail-closed・env の停止スイッチ無し・許可リスト (§17.18)・§17.19 の 2 条件はそのまま。F-2 (symlink と `..`) と素の `git pull` は範囲外。
+
+**総当たり** (旧 26e95a0 / e61bbb3 / 新 lib を importlib で並べ、`git worktree add` で作った本物の linked worktree・`.git` の無い残り・中間ディレクトリを持つ fixture で `decide()` に流した。前置き 39 (F-1 の 4 形・`..` の数・`-P` / `-L`・`git -C` の中間 / 残り / `..`・存在しない行き先の `&&` / `;`・日常の形・#468 の意図した形) × git の書き方 4 × 動詞 13 + 個別 7 形、cwd 7 通り (W / W/scripts / `.claude/worktrees` / `<mission>` / 残り / T / 無し) で 12,334 通り):
+- 「e61bbb3 = DENY かつ新 = OK」0 件。
+- 「旧 = DENY かつ新 = OK」は意図した 2 形とその変種だけ: `cd $TARGET_DIR && [git log &&] cd .claude/worktrees/m/t && git …` と plan.sh の `--result-file -` のヒアドキュメント。ほかに `cd $TARGET_DIR.bak && git …` (§17.19 と同じ)。
+- 「e61bbb3 = OK かつ新 = DENY かつ旧 = OK」2,054 件は旧の文字列判定も cwd を見ないので穴と誤爆が混ざる。前置き (cd / `-C` の部分) だけを実際に動かし、後ろに読み取りの `git rev-parse --absolute-git-dir` を付けて「その位置で git が使う git dir」を確かめた: 破壊的動詞のケースのうち git が linked worktree で動くもの **0 件**。残り (688 件) はすべて行き先が存在せず cd / `git -C` が失敗して git が動かない形 (cwd が中間 / 残りのときの `cd scripts && …`・`cd .claude/worktrees/m/t && …`、`cd $TARGET_DIR/.claude/worktrees/m/nonexistent && …`、`git -C ../gone` 等)。
+- 新 = OK で破壊的 git が実際に主 checkout で動くのは `git pull --rebase` の 183 件だけで、e61bbb3 / 旧も OK (§17.19 の「集合の食い違いは文字列判定」で、文字列に参照が無い形。素の `git pull` と同じ P3-3 の側。退行ではない)。
+
+**テスト**: `scripts/test_main_repo_git_guard.sh` の fixture を本物の git repo + `git worktree add` の linked worktree にした (`_mk_git_repo` / `_mk_worktree`。gc.auto=0 / maintenance.auto=false)。Test 39j (F-1 の 4 形と変種 9 形 × cwd 3・cwd が中間 / 残りの素の git 3・cwd=W からの `..` 4) は DENY、39k (W と W/scripts での日常の形・#468 の意図した形・cwd=T からの worktree への cd / `-C`・crewvia 本体の worktree) は OK。赤の確認: lib を e61bbb3 に入れ替えると 317 passed / 34 failed (39j の 34 件だけ)。`tests/test_git_decisions_go_through_policy.py` の許可リストの行は `_in_main_checkout` → `_is_linked_worktree_under` に移した (`.claude/worktrees` の文字列を持つ関数が変わったため)。
+
+**残るもの**: `git pull --rebase` / 素の `git pull` を cwd が主 checkout で打つ形 (P3-3)。F-2 (symlink と `..` の扱い: 評価器は realpath で追うので `cd -L` の論理パスとずれうる)。
 

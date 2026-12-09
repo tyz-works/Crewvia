@@ -34,6 +34,16 @@ PRECONDITION_UNMET=3
 setup_queue() {
   TEST_QUEUE="$(mktemp -d)"
   TEST_TARGET="$(mktemp -d)"
+  # PR-2 (knowledge/git-policy.md §17): target_dir の task も target repo の中に worktree を作る = 本物の git repo (origin 付き) が要る
+  TEST_TARGET_ORIGIN="${TEST_TARGET}.origin.git"
+  git init -q --bare -b main "$TEST_TARGET_ORIGIN"
+  git init -q -b main "$TEST_TARGET"
+  echo x >"$TEST_TARGET/README"
+  git -C "$TEST_TARGET" add README
+  git -C "$TEST_TARGET" -c user.name=t -c user.email=t@example.com commit -q -m init
+  git -C "$TEST_TARGET" remote add origin "$TEST_TARGET_ORIGIN"
+  git -C "$TEST_TARGET" push -q origin main
+  git -C "$TEST_TARGET" remote set-head origin main
   TEST_MISSION="${1:-test-assignment-identity}"
   MISSION_DIR="$TEST_QUEUE/missions/$TEST_MISSION"
   TASKS_DIR="$MISSION_DIR/tasks"
@@ -65,12 +75,13 @@ YAML
 cleanup_queue() {
   [[ -n "${TEST_QUEUE:-}" && -d "$TEST_QUEUE" ]] && rm -rf "$TEST_QUEUE"
   [[ -n "${TEST_TARGET:-}" && -d "$TEST_TARGET" ]] && rm -rf "$TEST_TARGET"
+  [[ -n "${TEST_TARGET_ORIGIN:-}" && -d "$TEST_TARGET_ORIGIN" ]] && rm -rf "$TEST_TARGET_ORIGIN"
   return 0
 }
 
 # add_task <id> [status] [worker] [started_at]
 #
-# target_dir を埋めておくのは worktree 作成 (git subprocess) を抑止するため。
+# target_dir を埋めておくのは本体 repo の worktree 作成を避けるため (target の worktree は使い捨ての TEST_TARGET の中にできる)。
 add_task() {
   local id="$1" status="${2:-pending}" worker="${3:-null}" started="${4:-null}"
 

@@ -15,4 +15,6 @@ crewvia_create_worktree() {
   local wt="${root}/.claude/worktrees/${mission_slug}/${task_id}-${task_slug}"
   mkdir -p "$wt" || return 1
   echo "$wt"
+  # target モード (第 4 引数 = target_dir): 本物と同じく 2 行目に観測した既定 branch を出す (stub は main 固定)
+  if [[ $# -ge 4 ]]; then echo "main"; fi
 }

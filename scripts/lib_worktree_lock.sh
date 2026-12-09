@@ -40,3 +40,27 @@ crewvia_wt_git() {
     git -C "$repo" "$@"
   fi
 }
+
+
+# crewvia_wt_exclude <repo> <line>...  — <repo> の `<git common dir>/info/exclude` に、無い行だけを追記する
+#   (target repo の task の worktree と .crewvia-env を git status に出さない。knowledge/git-policy.md §17.2)。
+#   追記だけ (既存の行は触らない・末尾が改行でなければ足す)。worktree ロックと同じ lock ファイルで直列にする
+#   (同じ repo への pull が同時に同じ行を 2 回足さない)。取れない・書けないときは return 1。ロックの定義はここ 1 か所。
+crewvia_wt_exclude() {
+  local repo="$1"; shift
+  local gcd file line
+  gcd="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  [[ -d "$gcd" ]] || return 1
+  file="${gcd}/info/exclude"
+  mkdir -p "${gcd}/info" || return 1
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 60 9 || exit 1
+    fi
+    [[ -e "$file" ]] || : >"$file" || exit 1
+    if [[ -s "$file" && -n "$(tail -c 1 "$file")" ]]; then printf '\n' >>"$file" || exit 1; fi
+    for line in "$@"; do
+      grep -qxF -- "$line" "$file" || printf '%s\n' "$line" >>"$file" || exit 1
+    done
+  ) 9>>"${gcd}/${CREWVIA_WT_LOCK_NAME}" 2>/dev/null
+}

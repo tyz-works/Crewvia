@@ -30,6 +30,7 @@ review task が走る時点 (実装 task が done 済み) ではキューに聞�
 
 from __future__ import annotations
 
+from target_repo_fixture import make_target_repo
 import json
 import pathlib
 import shutil
@@ -173,8 +174,7 @@ def test_a_downstream_review_task_without_deliverable_declared_upstream_is_still
 def test_a_same_numbered_pr_in_a_different_target_dir_repo_is_not_a_candidate(repo, tmp_path):
     """PR 番号は repo ごとに独立に採番されるので、crewvia 本体の #42 と TARGET_DIR の別 repo の #42 が
     衝突しうる。絞らなければ別の repo の task を間違って返す (t006 retry / review P2)。"""
-    other_repo = tmp_path / "other-repo"
-    other_repo.mkdir()
+    other_repo = make_target_repo(tmp_path / "other-repo")
     p = repo.plan("add", "cross-repo impl", "--mission", MISSION, "--skills", "code",
                   "--deliverable", "pr", "--target-dir", str(other_repo), agent="Director")
     assert p.returncode == 0, p.stderr
@@ -192,8 +192,7 @@ def test_a_same_numbered_pr_in_a_different_target_dir_repo_is_not_a_candidate(re
 
 def test_target_dir_env_var_scopes_like_the_flag(repo, tmp_path):
     """`--target-dir` が無ければ `TARGET_DIR` env を見る (`pull` と同じ規則)。"""
-    other_repo = tmp_path / "other-repo"
-    other_repo.mkdir()
+    other_repo = make_target_repo(tmp_path / "other-repo")
     p = repo.plan("add", "cross-repo impl", "--mission", MISSION, "--skills", "code",
                   "--deliverable", "pr", "--target-dir", str(other_repo), agent="Director")
     assert p.returncode == 0, p.stderr
@@ -217,8 +216,7 @@ def test_an_empty_target_dir_flag_is_refused_not_treated_as_omitted(repo, tmp_pa
     落ちて別 repo の同番号 PR の task を成功として返す (#339 の Codex P2)。exit 1・stdout 空・何も書かない。"""
     _pull_and_done(repo, 77)
     # env の TARGET_DIR が正しくても、渡されて空の flag は拒否 (env に落とさない)。
-    other = tmp_path / "other"
-    other.mkdir()
+    other = make_target_repo(tmp_path / "other")
     for env in (None, {"TARGET_DIR": str(other)}):
         out = repo.plan("resolve-pr", "77", "--target-dir", empty, agent=None, extra_env=env)
         assert_refused(out, "--target-dir")

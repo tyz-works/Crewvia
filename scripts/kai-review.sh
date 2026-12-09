@@ -410,6 +410,46 @@ else
   fi
 fi
 
+# --- card の target_dir / pr_repo (他 repo の PR の review。knowledge/git-policy.md §17.5) ---
+# review の対象 repo は crewvia 本体とは限らない: card に target_dir があれば、PR の fetch・一時 worktree・diff の base は
+# **その repo** のもの (旧実装は常に crewvia 側の repo を見ていて、target の PR には repo も base も合わなかった)。
+# pr_repo (owner/name) があれば gh は --repo で、無ければ target_dir を cwd にして gh を呼ぶ。読めなければ従来どおり
+# crewvia 本体 (card が無い単体試験・--dry-run を壊さない)。
+read_card_target() {
+  python3 - "${CREWVIA_QUEUE:-${CREWVIA_REPO_ROOT:-$REPO_ROOT}/queue}" "$MISSION_SLUG" "$TASK_ID" "$SCRIPT_DIR" 2>/dev/null <<'PYEOF' || true
+import glob, os, sys
+queue, slug, tid, scripts = sys.argv[1:5]
+sys.path.insert(0, scripts)
+import lib_task_cards as cards
+paths = glob.glob(os.path.join(queue, 'missions', slug or '*', 'tasks', tid + '.md'))
+if len(paths) != 1:
+    sys.exit(0)
+meta, _body = cards.read_task_card(paths[0], tid)
+if cards.is_unreadable(meta) or not isinstance(meta, dict):
+    sys.exit(0)
+def one_line(v):
+    return v if isinstance(v, str) and '\n' not in v and '\r' not in v else ''
+print(one_line(meta.get('target_dir')))
+print(one_line(meta.get('pr_repo')))
+PYEOF
+}
+CARD_TARGET_DIR=""
+CARD_PR_REPO=""
+{ IFS= read -r CARD_TARGET_DIR; IFS= read -r CARD_PR_REPO; } < <(read_card_target) || true
+if [[ -n "$CARD_TARGET_DIR" && ( "$CARD_TARGET_DIR" != /* || ! -d "$CARD_TARGET_DIR" ) ]]; then
+  fail_needs_director "NEEDS FIX: card の target_dir が存在する絶対パスの dir ではありません: ${CARD_TARGET_DIR@Q}"
+fi
+# gh を対象 repo に向ける (pr_repo があれば --repo。無ければ target_dir を cwd に)
+gh_for_pr() {
+  if [[ -n "$CARD_PR_REPO" ]]; then
+    gh "$@" --repo "$CARD_PR_REPO"
+  elif [[ -n "$CARD_TARGET_DIR" ]]; then
+    (cd "$CARD_TARGET_DIR" && gh "$@")
+  else
+    gh "$@"
+  fi
+}
+
 # --- gh コマンド確認 ---
 if ! command -v gh &>/dev/null; then
   fail_needs_director "NEEDS FIX: gh command not found on this machine"
@@ -419,7 +459,7 @@ fi
 
 # --- PR の head branch 取得 ---
 _info "Fetching PR#${PR_NUM} head branch..."
-HEAD_BRANCH=$(gh pr view "$PR_NUM" --json headRefName --jq '.headRefName' 2>&1) || {
+HEAD_BRANCH=$(gh_for_pr pr view "$PR_NUM" --json headRefName --jq '.headRefName' 2>&1) || {
   fail_needs_director "NEEDS FIX: gh pr view #${PR_NUM} failed — ${HEAD_BRANCH}"
 }
 
@@ -432,7 +472,7 @@ _info "PR#${PR_NUM} head branch: ${HEAD_BRANCH}"
 # --- 主 working tree (worktree 非依存の実体) ---
 # git fetch はここで実行するが、checkout はしない。主 WT の HEAD は一切動かさない
 # (F1b, PR#180) — review は専用の使い捨て worktree で行う。
-WORK_DIR="${CREWVIA_REPO_ROOT:-$REPO_ROOT}"
+WORK_DIR="${CARD_TARGET_DIR:-${CREWVIA_REPO_ROOT:-$REPO_ROOT}}"
 _info "Repo root (unaffected by review): ${WORK_DIR}"
 
 # --- PR の head commit を fetch (F-2, PR#180) ---
@@ -489,8 +529,15 @@ _info "PR#${PR_NUM} head before review: ${HEAD_BEFORE}"
 if [[ -z "$MISSION_SLUG" ]]; then
   fail_needs_director "NEEDS FIX: cannot resolve the PR base for ${TASK_ID} — the mission is unknown (fail-closed, no fallback to main)"
 fi
-if ! PR_BASE_BRANCH="$(python3 "${SCRIPT_DIR}/lib_git_policy.py" pr-base --lines \
-       --queue "${CREWVIA_QUEUE:-${CREWVIA_REPO_ROOT:-$REPO_ROOT}/queue}" --mission "$MISSION_SLUG" 2>&1)" \
+if [[ -n "$CARD_TARGET_DIR" ]]; then
+  # target repo の PR: base は mission の `git:` (crewvia 本体の repo の値) でなく、pull が record に記録した target の
+  # 既定 branch (`plan.sh pr-base`。§17.5)。worktree 無しで走った旧 task は今までどおり main、読めなければ止める。
+  _pr_base_cmd=("$PLAN_SH" pr-base --mission "$MISSION_SLUG" --task "$TASK_ID")
+else
+  _pr_base_cmd=(python3 "${SCRIPT_DIR}/lib_git_policy.py" pr-base --lines
+                --queue "${CREWVIA_QUEUE:-${CREWVIA_REPO_ROOT:-$REPO_ROOT}/queue}" --mission "$MISSION_SLUG")
+fi
+if ! PR_BASE_BRANCH="$("${_pr_base_cmd[@]}" 2>&1)" \
    || [[ -z "$PR_BASE_BRANCH" ]]; then
   fail_needs_director "NEEDS FIX: cannot resolve the PR base for ${MISSION_SLUG}/${TASK_ID} — ${PR_BASE_BRANCH:-no output} (fail-closed, no fallback to main)"
 fi
@@ -1373,7 +1420,7 @@ RESULT_FILE="$(mktemp "${TMPDIR:-/tmp}/kai-review-result.XXXXXX")"
 # 一致するときだけ approved_head を書く。approved_head: 行は Result の最後の非空行でなければ
 # ならない (唯一の不変条件) ので、全文を組み立てた後に追記する。要修正の経路では書かない。
 if [[ $NEEDS_FIX -eq 0 ]]; then
-  if CURRENT_HEAD="$(gh pr view "$PR_NUM" --json headRefOid --jq '.headRefOid' 2>&1)" \
+  if CURRENT_HEAD="$(gh_for_pr pr view "$PR_NUM" --json headRefOid --jq '.headRefOid' 2>&1)" \
      && [[ "$CURRENT_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
     if [[ "$CURRENT_HEAD" == "$HEAD_BEFORE" ]]; then
       printf '\napproved_head: %s\n' "$HEAD_BEFORE" >> "$RESULT_FILE"

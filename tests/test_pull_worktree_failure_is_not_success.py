@@ -213,12 +213,13 @@ def test_failed_task_is_not_handed_out_again(repo):
     assert again.returncode == 2, (again.stdout, again.stderr)
 
 
-def test_target_dir_task_keeps_todays_behaviour(repo):
+def test_target_dir_task_without_a_worktree_is_no_longer_a_success(repo):
+    """PR-2: target の task も worktree を作れなければ成功の null を返さない (helper が無ければ N2・needs_director)。"""
     path = repo.queue / "missions" / MISSION / "tasks" / "t001.md"
     path.write_text(path.read_text().replace("target_dir: null", f"target_dir: {repo.root}"))
     (repo.root / "scripts" / "git-helpers.sh").unlink()
     p = repo.plan("pull", "--agent", AGENT, "--skills", "code", "--task", "t001",
                   "--mission", MISSION, "--target-dir", str(repo.root))
-    assert p.returncode == 0, p.stderr
-    assert json.loads(p.stdout)["worktree_path"] is None
+    assert p.returncode == 1 and p.stdout == "", (p.stdout, p.stderr)
+    assert repo.card()["status"] == "needs_director"
     assert not repo.wt.exists()

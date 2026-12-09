@@ -3568,6 +3568,41 @@ def cmd_resolve_mission(args):
     die(f"task '{task_id}' not found in mission(s): {slugs}")
 
 
+def _target_pr_base_from_record(slug, meta):
+    """target_dir の task の PR base を、card の今の (最新の) 試行の record の `git` 欄から読む (§17.5)。読み取り専用。
+
+    戻り値 `(kind, value)`: `('ok', <既定 branch>)` / `('legacy', None)` / `('fail', <理由>)`。
+    新旧を分ける印は **`git.worktree` が null か** (`git` 欄の有無ではない: record の `git` は常に 5 キーで、worktree 無しで
+    走った旧 task も全部 null の 5 キーを持つ)。
+      (a) `git.worktree` が非 null で `git.pr_base` が `branch_name_problem` を通る → ok
+      (b) card に試行が無い / record が無い / `git.worktree` が null → legacy (今までどおり `main`)
+      (c) record が読めない・形が違う・id が不正、`git.worktree` が非 null なのに `pr_base` が null・空・不正 → fail
+    """
+    xid = meta.get('current_execution_id')
+    if xid is None or xid == '':
+        return ('legacy', None)
+    if not _EXEC.is_execution_id(xid):
+        return ('fail', 'current_execution_id の形が不正です')
+    try:
+        got = _STORE.read_execution_record(QUEUE_DIR, slug, xid)
+    except _STORE.InvalidName:
+        return ('fail', 'mission の識別子が不正です')
+    if got[0] == 'absent':
+        return ('legacy', None)
+    if got[0] == 'unreadable':
+        return ('fail', f'試行の record を読めません ({got[1]})')
+    record = got[1]
+    if _EXEC.record_shape_problem(record) is not None:
+        return ('fail', '試行の record の形が不正です')
+    git = record['git']
+    if git.get('worktree') is None:
+        return ('legacy', None)
+    value = git.get('pr_base')
+    if not isinstance(value, str) or _GIT_POLICY.branch_name_problem(value) is not None:
+        return ('fail', 'record の git.pr_base が使えません (null・空・不正)')
+    return ('ok', value)
+
+
 def cmd_pr_base(args):
     """PR の base branch を 1 行出す (読み取り専用。ロックも取らない・queue を書かない)。
 
@@ -3579,9 +3614,11 @@ def cmd_pr_base(args):
       * `--mission <slug> --task <id>` (どちらかが指定されたら明示の形。両方必須・空も指定とみなして検証で拒否): 他人の task の PR を扱う Director / review の Worker 向け。
         AGENT_NAME・assignment・status・worker を見ない (所有者の検査をしない)。
 
-    task が決まった後は共通: card に `target_dir` があれば `DEFAULT_PR_BASE` (範囲外。今の挙動を保つ。mission の
-    `git:` は見ない)、無ければ mission.yaml の `git:` の `pr_base` (Resolver)。`--diff-ref` は branch 名の代わりに
-    diff の base の ref (crewvia の task は `origin/<pr_base>`、TARGET_DIR の task は local の `main`)。
+    task が決まった後は共通: card に `target_dir` があれば、**今の試行の record の `git` 欄**を読む (§17.5。mission の
+    `git:` は見ない): (a) `git.worktree` が非 null で `git.pr_base` が使える → それ・(b) record が無い / `git.worktree` が
+    null (worktree 無しで走った旧 task) → `DEFAULT_PR_BASE` (D17)・(c) record が読めない / `git.worktree` が非 null なのに
+    `pr_base` が使えない → exit 1 (main に倒さない)。target_dir が無ければ mission.yaml の `git:` の `pr_base` (Resolver)。
+    `--diff-ref` は branch 名の代わりに diff の base の ref (`origin/<pr_base>`。旧 target task (b) だけ local の `main`)。
 
     **決められなければ exit 1・stdout 空**。`main` に倒さない (custom の `pr_base` の mission で PR の行き先を間違える)。
     active mission だけを見る: 退避済み (archive) の mission の task は exit 1 (PR を作る・付け替えるのは merge 前で、
@@ -3630,8 +3667,15 @@ def cmd_pr_base(args):
                 f"(status={meta.get('status')}, worker={meta.get('worker')})。assignment と card が食い違っています")
 
     if meta.get('target_dir'):
-        # 範囲外 (TARGET_DIR の task): 今の挙動を保つ。既定値を使う場所はここ 1 か所 (Resolver の定数)。
-        print(_GIT_POLICY.DEFAULT_PR_BASE)
+        kind, value = _target_pr_base_from_record(slug, meta)
+        if kind == 'fail':
+            die(f"pr-base: {slug}/{task_id}: target の task の PR base を決められません ({value})。"
+                f"main に倒しません (worktree を作った task の base が読めないのは異常です)")
+        if kind == 'legacy':
+            # record が無い / worktree 無しで走った旧 task: 今までの挙動 (D17)。既定値を使う場所はここ 1 か所 (Resolver の定数)。
+            print(_GIT_POLICY.DEFAULT_PR_BASE)
+        else:
+            print(f"{_GIT_POLICY.REMOTE}/{value}" if opts.get('--diff-ref') else value)
         return
     try:
         policy = _GIT_POLICY.load_git_policy(slug, queue_dir=QUEUE_DIR)
@@ -4228,7 +4272,7 @@ def _pull_start(slug, task_id, agent, generation, execution_id, git_context, mod
     return outcome['started'], outcome['why'], outcome['code']
 
 
-def _pull_git_context(slug, task_id, task_slug, worktree_path, pass_fds=()):
+def _pull_git_context(slug, task_id, task_slug, worktree_path, pass_fds=(), target_base=None):
     """record の `git` に入れる値 (記録だけ。判断には使わない)。決められない欄は入れない。branch / PR base は Resolver から、
     `head_at_start` は worktree の HEAD (W2 で前の試行の commit が残った worktree を再利用したとき、どの commit から
     始めた試行かを後から追う)。base は観測 (`git show-ref`) が要るので記録しない。"""
@@ -4236,7 +4280,8 @@ def _pull_git_context(slug, task_id, task_slug, worktree_path, pass_fds=()):
     try:
         policy = _GIT_POLICY.load_git_policy(slug, queue_dir=QUEUE_DIR)
         ctx['branch'] = _GIT_POLICY.task_branch(policy, mission_slug=slug, task_id=task_id, task_slug=task_slug)
-        ctx['pr_base'] = _GIT_POLICY.pr_base(policy)
+        # target repo の task は mission の `git:` の pr_base でなく、helper が観測した既定 branch (§17.3・§17.5)
+        ctx['pr_base'] = target_base if target_base is not None else _GIT_POLICY.pr_base(policy)
     except _GIT_POLICY.GitPolicyError:
         pass        # worktree は作れている (= Resolver は通った)。記録の欄が欠けるだけ
     try:
@@ -4776,63 +4821,80 @@ def cmd_pull(args):
     worktree_path = None
     task_target_dir = chosen_holder[0].get('target_dir')
 
-    # GIT-05: crewvia 本体の task (target_dir なし) は、worktree を作れなかったら成功扱いにしない。
-    # null の `worktree_path` を成功で返すと、Worker は cd せず主 checkout で作業を始める。
+    # GIT-05: どの task も (crewvia 本体も target_dir の task も)、worktree を作れなかったら成功扱いにしない。
+    # null の `worktree_path` を成功で返すと、Worker は cd せず主 checkout で作業を始める (事故 A。§17.1)。
     # 失敗は needs_director へ (pending に戻すと同じ Worker に配り直され続ける。knowledge/git-policy.md §1.2)。
     wt_failure = None   # (分類, 詳細)
-    if not task_target_dir:
-        git_helpers = os.path.join(REPO_ROOT, 'scripts', 'git-helpers.sh')
-        if not os.path.isfile(git_helpers):
-            wt_failure = ('N2', 'scripts/git-helpers.sh が無いので worktree を作れません')
+    target_base = None  # target の task: helper が観測した既定 branch (2 行目)。record の git.pr_base に入る
+    git_helpers = os.path.join(REPO_ROOT, 'scripts', 'git-helpers.sh')
+    if not os.path.isfile(git_helpers):
+        wt_failure = ('N2', 'scripts/git-helpers.sh が無いので worktree を作れません')
+    elif task_target_dir and not (isinstance(task_target_dir, str) and os.path.isabs(task_target_dir)
+                                  and os.path.isdir(task_target_dir)):
+        wt_failure = ('T2', f'target_dir が存在する絶対パスの dir ではありません: {task_target_dir!r}')
+    else:
+        wt_cmd = (
+            f'source {shlex.quote(git_helpers)} && '
+            f'crewvia_create_worktree {shlex.quote(mission_slug)} '
+            f'{shlex.quote(task_id)} {shlex.quote(task_slug)}'
+            # target の task: 第 4 引数 = target repo の主 checkout (target モード。cwd も同じにする)
+            + (f' {shlex.quote(task_target_dir)}' if task_target_dir else '')
+        )
+        wt = subprocess.run(
+            ['bash', '-c', wt_cmd],
+            capture_output=True, text=True, cwd=(task_target_dir or REPO_ROOT),
+            # helper が Resolver に mission.yaml を読ませる。plan.sh 自身と同じ queue を指す。
+            env={**os.environ, 'CREWVIA_QUEUE': QUEUE_DIR},
+            # 準備ロックの記述子を子孫に持たせる: この python だけが SIGKILL されても、helper / git が生きている間は
+            # ロックが外れない (外れると、再試行の pull が同じ予約を再開して**別の helper を同時に走らせる**)。
+            pass_fds=(prepare_lock.fileno(),),
+        )
+        # git の警告 (fetch 失敗・local main fallback・既存 worktree の再利用) は成功時も残す。
+        if wt.stderr.strip():
+            print(wt.stderr.rstrip('\n'), file=sys.stderr)
+        if wt.returncode != 0:
+            err_lines = [l for l in wt.stderr.strip().splitlines() if l.strip()]
+            last = err_lines[-1] if err_lines else f'exit {wt.returncode}'
+            tag = re.search(r'\b([WPT][0-9])\b', last)
+            wt_failure = (tag.group(1) if tag else 'W5', last)
         else:
-            wt_cmd = (
-                f'source {shlex.quote(git_helpers)} && '
-                f'crewvia_create_worktree {shlex.quote(mission_slug)} '
-                f'{shlex.quote(task_id)} {shlex.quote(task_slug)}'
-            )
-            wt = subprocess.run(
-                ['bash', '-c', wt_cmd],
-                capture_output=True, text=True, cwd=REPO_ROOT,
-                # helper が Resolver に mission.yaml を読ませる。plan.sh 自身と同じ queue を指す。
-                env={**os.environ, 'CREWVIA_QUEUE': QUEUE_DIR},
-                # 準備ロックの記述子を子孫に持たせる: この python だけが SIGKILL されても、helper / git が生きている間は
-                # ロックが外れない (外れると、再試行の pull が同じ予約を再開して**別の helper を同時に走らせる**)。
-                pass_fds=(prepare_lock.fileno(),),
-            )
-            # git の警告 (fetch 失敗・local main fallback・既存 worktree の再利用) は成功時も残す。
-            if wt.stderr.strip():
-                print(wt.stderr.rstrip('\n'), file=sys.stderr)
-            if wt.returncode != 0:
-                err_lines = [l for l in wt.stderr.strip().splitlines() if l.strip()]
-                last = err_lines[-1] if err_lines else f'exit {wt.returncode}'
-                tag = re.search(r'\b([WP][0-9])\b', last)
-                wt_failure = (tag.group(1) if tag else 'W5', last)
-            else:
-                candidate = wt.stdout.strip()
-                if not candidate or not os.path.isdir(candidate):
-                    wt_failure = ('N6', f'worktree の path を得られませんでした: {candidate!r}')
+            out_lines = wt.stdout.splitlines()
+            candidate = out_lines[0].strip() if out_lines else ''
+            if task_target_dir:
+                # target モードは 2 行 (path / 既定 branch)。2 行目が無い・空・許可集合に入らないなら T1
+                # (本体の `pr_base` を黙って使わない)
+                base_line = out_lines[1].strip() if len(out_lines) >= 2 else ''
+                if (len(out_lines) != 2 or not base_line
+                        or _GIT_POLICY.branch_name_problem(base_line) is not None):
+                    wt_failure = ('T1', f'target repo の既定 branch を helper から得られませんでした: {base_line!r}')
                 else:
-                    env_file = os.path.join(candidate, '.crewvia-env')
-                    # Worker が source する最中に読まれうる (途中までの内容で mission を取り違える)。
-                    # ロックは要らない (worktree はこの task 専用) が、書き方は原子的にする。
-                    # 再利用 (W2) でも毎回書き直す。
-                    env_text = (
-                        f'export CREWVIA_MISSION_SLUG={shlex.quote(mission_slug)}\n'
-                        f'export CREWVIA_TASK_ID={shlex.quote(task_id)}\n'
-                        f'export CREWVIA_TASK_SLUG={shlex.quote(task_slug)}\n'
-                        # 試行の ID はここに書かない: 再 pull で上書きされる古い値を source して名乗る事故の元になる
-                        # (名乗りは pull の JSON の execution_id を `--execution` で渡す。execution.md §20.11)。
-                    )
-                    try:
-                        _STORE.atomic_write_text(env_file, env_text)
+                    target_base = base_line
+            if wt_failure is not None:
+                pass
+            elif not candidate or not os.path.isdir(candidate):
+                wt_failure = ('N6', f'worktree の path を得られませんでした: {candidate!r}')
+            else:
+                env_file = os.path.join(candidate, '.crewvia-env')
+                # Worker が source する最中に読まれうる (途中までの内容で mission を取り違える)。
+                # ロックは要らない (worktree はこの task 専用) が、書き方は原子的にする。
+                # 再利用 (W2) でも毎回書き直す。
+                env_text = (
+                    f'export CREWVIA_MISSION_SLUG={shlex.quote(mission_slug)}\n'
+                    f'export CREWVIA_TASK_ID={shlex.quote(task_id)}\n'
+                    f'export CREWVIA_TASK_SLUG={shlex.quote(task_slug)}\n'
+                    # 試行の ID はここに書かない: 再 pull で上書きされる古い値を source して名乗る事故の元になる
+                    # (名乗りは pull の JSON の execution_id を `--execution` で渡す。execution.md §20.11)。
+                )
+                try:
+                    _STORE.atomic_write_text(env_file, env_text)
+                    worktree_path = candidate
+                except _STORE.StoreError as _e:
+                    if _committed_durability_failure(_e):
+                        print(f"[plan.sh pull] warn: {env_file} は書き込み済みですが、親ディレクトリの fsync に失敗しました "
+                              f"({_e})", file=sys.stderr)
                         worktree_path = candidate
-                    except _STORE.StoreError as _e:
-                        if _committed_durability_failure(_e):
-                            print(f"[plan.sh pull] warn: {env_file} は書き込み済みですが、親ディレクトリの fsync に失敗しました "
-                                  f"({_e})", file=sys.stderr)
-                            worktree_path = candidate
-                        else:
-                            wt_failure = ('N7', f'{env_file} を書けません ({_e})')
+                    else:
+                        wt_failure = ('N7', f'{env_file} を書けません ({_e})')
 
     if wt_failure is not None:
         _pull_worktree_failed(mission_slug, task_id, agent, started_holder[0], execution_id, *wt_failure)
@@ -4840,7 +4902,7 @@ def cmd_pull(args):
     # start (reserved → running) は JSON を出す**前**にコミットする: reserved の試行では誰も作業を始めていない
     # (だから同じ Worker の再 pull が同じ試行を再開できる) という不変条件。CAS が外れたら何も書かず JSON も出さない。
     git_context = (_pull_git_context(mission_slug, task_id, task_slug, worktree_path,
-                                      pass_fds=(prepare_lock.fileno(),))
+                                      pass_fds=(prepare_lock.fileno(),), target_base=target_base)
                    if worktree_path is not None else None)
     started, why, why_code = _pull_start(mission_slug, task_id, agent, started_holder[0], execution_id, git_context,
                                          model=worker_model)

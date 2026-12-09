@@ -168,7 +168,8 @@ ALLOWED_WRITES: dict[tuple[str, str], tuple[int, str]] = {
     # ---- 入口のスクリプト・hooks ---------------------------------------------------------------------
     ('git-helpers.sh', '<bash>'): (1, R_DIR + "。git worktree の親 dir (`mkdir -p \"$(dirname \"$worktree_path\")\"`)。queue の外。"
                                       "コメント中の `<<X` が走査を打ち切っていたときは見えなかった (t035)"),
-    ('lib_worktree_lock.sh', '<bash>'): (2, R_LOCK + "。t001: worktree add / remove・fetch を repo 単位で直列化する flock のロックファイル (.git 配下の空ファイル `8>>` / `9>>`。新名 crewvia-worktree.lock と移行用の旧名 kai-review-worktree.lock)。状態を持たない・queue / registry ではない。"),
+    ('lib_worktree_lock.sh', '<bash>'): (7, R_LOCK + "。t001: worktree add / remove・fetch を repo 単位で直列化する flock のロックファイル (.git 配下の空ファイル `8>>` / `9>>`。新名 crewvia-worktree.lock と移行用の旧名 kai-review-worktree.lock)。状態を持たない・queue / registry ではない。"
+                                 "PR-2 (§17.2): `crewvia_wt_exclude` が target repo の `<git common dir>/info/exclude` に 2 行を追記する (5 件。target repo の中の git 管理外のファイルで queue / registry ではない。tracked の .gitignore を書き換えないための置き場)。"),
     ('kai-review.sh', '<bash>'): (51, R_MARK + "。reviewer の heartbeat と、review の一時ファイル / worktree (" + R_TMP + ")。"
                                  "card に残す Result の一時ファイル (mktemp。queue / registry ではない)。"
                                  "t002: git worktree add / remove の直列化 (flock のロックファイル) は今は lib_worktree_lock.sh の crewvia_wt_git に寄せてあり (その行は上の lib_worktree_lock.sh)、この行の件数は kai-review.sh の他の書き込みの数。状態を持たない・queue / registry ではない。"

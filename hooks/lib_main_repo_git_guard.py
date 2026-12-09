@@ -114,7 +114,8 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 §17.20 (F-1): 「主 checkout の外 (= worktree の中)」は _is_linked_worktree_under の 1 か所で決める。その位置から上に
 たどって最初の .git が `gitdir: ` で始まるファイルで、`<anchor>/.claude/worktrees/` の下にあるときだけ外。パスの文字列
 (`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
-主 checkout を使う)。言えなければ主 checkout (DENY の側)。cd の行き先がディレクトリとして無ければ位置を変えない。
+主 checkout を使う)。言えなければ主 checkout (DENY の側)。cd / git -C の行き先がフック時点で無くても位置はそこに移す
+(前の段の git worktree add / clone / init が実行時に作りうる。無い場所は「worktree だと言えない」= DENY の側。§17.20.4)。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -826,11 +827,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 cur = _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
             else:
                 t, ok = pos[0]
-                nxt = _abs(t, cur) if (ok and t != '-') else None
-                # §17.20: 行き先がディレクトリとして無ければ cd は失敗し、位置は変わらない (`&&` なら後続は動かず、
-                # `;` なら元の位置で動く)。存在しない行き先を「その場所」として worktree か判定しない。
-                if nxt is None or os.path.isdir(nxt):
-                    cur = nxt
+                # §17.20.4: 行き先がフック時点で無くても「cd は失敗するから元の位置のまま」とはみなさない。同じコマンドの
+                # 前の段が実行時に作りうる (許可リストの中の `git worktree add` / `git clone` / `git init` は途中の
+                # ディレクトリを作る)。無い行き先はそのまま位置にし、_in_main_checkout が「worktree だと言えない」
+                # (= anchor の配下なら主 checkout) の側に倒す。
+                cur = _abs(t, cur) if (ok and t != '-') else None
         elif head == 'popd':
             cur = None
         elif _is_git_word(head):

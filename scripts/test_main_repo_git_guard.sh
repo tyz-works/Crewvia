@@ -739,6 +739,19 @@ for c in 'cd .. && git commit -m x' 'git -C .. commit -m x' 'cd ../../m/gone && 
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
 done
+# §17.20.4 (t001 差し戻し 1): フック時点で無い行き先への cd / git -C を「cd は失敗するから元の位置のまま」とみなさない。
+# 同じコマンドの前の段 (git worktree add は途中のディレクトリを作る) が実行時に行き先を作れば、後ろの git はそこ
+# (= 主 checkout の中) で動く。
+rm -rf "${FAKE_TARGET:?}/newdir"
+for c in 'git worktree add -b nb ../../../../newdir/w2 && cd ../../../../newdir && git checkout -b y' \
+         'git worktree add -b nb $TARGET_DIR/newdir/w2 && cd $TARGET_DIR/newdir && git checkout -b y' \
+         'git worktree add -b nb ../../../../newdir/w2 && cd ../../../../newdir && git reset --hard' \
+         'git worktree add ../../../../newdir/w2 && git -C ../../../../newdir checkout -b y' \
+         'git clone . ../../../../newdir/c && cd ../../../../newdir && git checkout -b y'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+if [ -e "$FAKE_TARGET/newdir" ]; then fail "newdir が作られた (hook は何も実行しないはず)"; else pass "newdir は作られていない"; fi
 echo "--- Test 39k (§17.20 F-1): 本物の worktree (root とサブディレクトリ) の日常の形は OK のまま ---"
 for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
   for c in "git add -A && git commit -m \"\$(cat <<'EOF'
@@ -774,11 +787,16 @@ for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m
 done
 echo "--- Test 39b: 説明文・パス名の git は誤爆させない (UNCERTAIN → 文字列判定でも OK) ---"
 for c in 'git commit -m "fix git checkout handling"' '/usr/bin/git commit -m m' \
-         'cd .claude/worktrees/m/t && git commit -m m' 'cat notes/git.md && git status' \
+         'cat notes/git.md && git status' \
          'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m'; do
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
 done
+# §17.20.4 (t001 差し戻し 1): cwd=W からの `cd .claude/worktrees/m/t` は W の中に無い行き先。フック時点で無い行き先は
+# 「worktree だと言えない」= 主 checkout の側なので deny (実地では cd が失敗して git は動かない = 実害の無い誤爆。
+# 前の段が行き先を作る形を OK にしないための代償)。
+STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: cd .claude/worktrees/m/t (W の中に無い) && git commit" "$EXIT" "$STDOUT"
 STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
 _assert_not_blocked "cwd=TARGET_DIR: cd .claude/worktrees/m/t && git commit" "$EXIT" "$STDOUT"
 echo "--- Test 38: --cwd に値が無ければ rc!=0 (hook は fail-closed) ---"

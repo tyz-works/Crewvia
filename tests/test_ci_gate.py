@@ -296,3 +296,42 @@ def test_update_pr_repo_can_be_cleared(repo):
     assert repo.plan("update", "t001", "--pr-repo", "null", "--mission", MISSION).returncode == 0
     card = next((repo.root / "queue" / "missions" / MISSION / "tasks").glob("t001.md")).read_text()
     assert "pr_repo" not in card
+
+
+# ---------------------------------------------------------------------------
+# 待ち始めより古い failed (wait_ci_gate.sh の --since)
+# ---------------------------------------------------------------------------
+
+def test_failed_recorded_before_wait_is_not_a_conclusion():
+    r = rec([chk("pytest", "failed"), chk("ci-ok", "failed")], observed=NOW - 100)
+    assert verdict(r) == (False, "failed")
+    assert ci.reason_for_wait("failed", r, NOW - 50) == "failed_before_wait"
+    assert ci.gate_reason_is_waitable("failed_before_wait")
+
+
+def test_failed_recorded_after_wait_start_is_a_conclusion():
+    r = rec([chk("pytest", "failed"), chk("ci-ok", "failed")], observed=NOW - 10)
+    assert ci.reason_for_wait("failed", r, NOW - 50) == "failed"
+
+
+@pytest.mark.parametrize("since", [None, True, float("nan"), "x"])
+def test_reason_for_wait_ignores_bad_since(since):
+    assert ci.reason_for_wait("failed", rec(observed=NOW - 100), since) == "failed"
+
+
+def test_reason_for_wait_only_rewrites_failed():
+    assert ci.reason_for_wait("running", rec(observed=NOW - 100), NOW) == "running"
+
+
+def test_cli_since_turns_an_older_failed_into_a_waitable_reason(repo):
+    import time
+    done_with_pr(repo)
+    put_gh(repo)
+    now = time.time()
+    write_rec(repo, rec([chk("pytest", "failed"), chk("ci-ok", "failed")], observed=now - 100))
+    p = gate(repo, "313", "--since", str(now - 20))
+    assert (p.returncode, p.stdout) == (1, "ci-gate: DENY PR #313 failed_before_wait\n")
+    p = gate(repo, "313", "--since", str(now - 200))       # 待ち始めの後に取り直された failed は結論
+    assert (p.returncode, p.stdout) == (1, "ci-gate: DENY PR #313 failed\n")
+    assert gate(repo, "313").stdout == "ci-gate: DENY PR #313 failed\n"
+    assert gate(repo, "313", "--since", "x").returncode != 0

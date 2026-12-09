@@ -131,7 +131,7 @@ set -euo pipefail
 #                              PR 番号から、その PR を作った task を <mission_slug>/<task_id> で 1 行出す
 #                              (repo の絞り込みは pull と同じ規則: --target-dir flag > TARGET_DIR env > crewvia 本体)
 #                              (読み取り専用。pr-base と同じく決められなければ exit 1・stdout 空。詳細は cmd_resolve_pr)
-#   plan.sh ci-gate <pr_number> [--target-dir <dir> | --repo <owner/name>]
+#   plan.sh ci-gate <pr_number> [--target-dir <dir> | --repo <owner/name>] [--since <epoch秒>]
 #                              PR の CI の門 (読み取り専用。通すとき exit 0、通さないとき exit 1 + 理由 1 行。設計: knowledge/ci-wait-operations.md §2.2)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -2891,7 +2891,7 @@ USAGE = {
     'history': 'plan.sh history <task_id> [--mission <slug>]',
     'pr-base': 'plan.sh pr-base [--mission <slug> --task <task_id>] [--diff-ref]',
     'resolve-pr': 'plan.sh resolve-pr <pr_number> [--target-dir <dir>]',
-    'ci-gate': 'plan.sh ci-gate <pr_number> [--target-dir <dir> | --repo <owner/name>]',
+    'ci-gate': 'plan.sh ci-gate <pr_number> [--target-dir <dir> | --repo <owner/name>] [--since <epoch秒>]',
     'model-for': 'plan.sh model-for <task_id> --mission <slug>',
 }
 
@@ -3771,8 +3771,17 @@ def cmd_ci_gate(args):
     記録は card の `pr_number` == N の task (active mission。`--target-dir` / `TARGET_DIR` / 無ければ crewvia 本体で
     絞る = `resolve-pr` と同じ規則) の `registry/ci/` の記録のうち `observed_at` が最も新しいもの。PR の現 head は
     門を引く瞬間に gh で取り直す。
+
+    `--since <epoch 秒>` (`wait_ci_gate.sh` の待ち始め): それより前に取った `failed` の記録は結論にせず
+    `DENY … failed_before_wait` (待つ側の語。`lib_ci_status.reason_for_wait`) にする。PASS には影響しない。
     """
-    opts, positional = parse_opts(args, {'--target-dir': 'value', '--repo': 'value'})
+    opts, positional = parse_opts(args, {'--target-dir': 'value', '--repo': 'value', '--since': 'value'})
+    since = None
+    if '--since' in opts:
+        try:
+            since = float(opts['--since'])
+        except ValueError:
+            _usage_exit("--since は epoch 秒の数値で指定してください")
     try:
         pr_number = int(positional[0])
     except ValueError:
@@ -3828,7 +3837,7 @@ def cmd_ci_gate(args):
     if err is not None and not ok:
         reason = f'unknown:{err}'
     if not ok:
-        deny(reason)
+        deny(_CI_STATUS.reason_for_wait(reason, newest, since))
     print(f"ci-gate: PASS PR #{pr_number} head={head}")
     # 承認 head の判定 (設計 §2.5)。exit コードは CI の門のまま (PASS = 0)。承認が無い・違うことは 2 行目の固定語で知らせる
     approved, why = _CI_STATUS.approval_verdict(reviews, pr_head=head)

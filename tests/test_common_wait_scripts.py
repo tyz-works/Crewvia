@@ -274,3 +274,12 @@ def test_wait_pid_ignores_proc_root_outside_test_isolation(tmp_path):
     finally:
         p.kill(); p.wait()
     assert r.returncode == 1 and "timeout" in r.stdout
+
+
+def test_ci_gate_passes_since_to_plan_sh(tmp_path):
+    import re
+    sh, _ = _gate_tree(tmp_path, [(1, "ci-gate: DENY PR #7 failed_before_wait"), (1, "ci-gate: DENY PR #7 failed")])
+    r = _run([sh, 7, "--interval", "1", "--timeout", "30"])
+    assert r.returncode == 1 and r.stdout.strip() == "ci-gate: DENY PR #7 failed"
+    lines = (tmp_path / "args").read_text().splitlines()
+    assert len(lines) == 2 and all(re.search(r"--since [0-9]+$", ln) for ln in lines)

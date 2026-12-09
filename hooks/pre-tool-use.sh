@@ -361,10 +361,12 @@ fi
 #   - 主リポジトリへの参照が無いコマンド、または破壊的 git 動詞が無いコマンド
 #     (read-only git や $CREWVIA_REPO_ROOT/scripts/plan.sh 呼び出しはこちら)
 #
-# 既知の限界 (Result にも明記する。worker.md の明文化が一次防御である前提は
-# 変わらない): 文字列マッチなので、変数に一度代入してから使う形
-# (`R=$CREWVIA_REPO_ROOT; cd $R && git ...`) や相対パスでの到達
-# (`cd ../../.. && git checkout ...`) は検出できない。
+# §17.17: 文字列判定に加えて、入力 JSON の .cwd とコマンド内の cd / pushd / git -C / --git-dir /
+# --work-tree を追って「その git が走るディレクトリ」を決める (lib の evaluate_by_cwd)。anchor の配下で
+# .claude/worktrees/ の外なら拒否 (cwd が主 checkout のままの素の `git checkout -b x`・二重引用符の
+# "$TARGET_DIR"・相対パスの `cd ../..` も止まる)。解決できないとき (知らない変数・コマンド置換・.cwd 無し)
+# は従来の文字列判定の答えをそのまま使う。残る限界: 変数に代入してから使う形 (`R=$X; cd $R`)・
+# `xargs git` / `sudo git` 等 git が先頭にない形 (文字列判定へ倒れる)。詳細: knowledge/git-policy.md §17.17。
 # PR-3 (§17.6): TARGET_DIR が設定済みの Worker は anchor に target の主 checkout を足して同じ判定にかける
 # (`cd $TARGET_DIR && git checkout -b ...` 等を拒否。TARGET_DIR/.claude/worktrees/ への参照は対象外)。
 # target に .git ディレクトリが無い・/ のときは target を足さず、従来どおり crewvia 本体の anchor だけ
@@ -373,6 +375,11 @@ if [ "$TOOL_NAME" = "Bash" ] && [ -n "$COMMAND" ] \
    && { [ -n "${TASK_ID:-}" ] || [ -n "${CREWVIA_TASK_ID:-}" ]; }; then
   _MRG_REPO_REAL="$(realpath -m "$_CREWVIA_REPO" 2>/dev/null || echo "$_CREWVIA_REPO")"
   _MRG_TARGET_ARGS=()
+  # §17.17: hook 入力 JSON の .cwd (前の Bash 呼び出しの cd を反映した作業ディレクトリ)。無い・空なら渡さない
+  # (= 文字列判定だけ。今までと同じ)。hook プロセスの $(pwd) は当てにしない。
+  _MRG_CWD="$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null || true)"
+  _MRG_CWD_ARGS=()
+  [ -n "$_MRG_CWD" ] && _MRG_CWD_ARGS=(--cwd "$_MRG_CWD")
   _MRG_ENABLED=false
   if [ -z "${TARGET_DIR:-}" ]; then
     [ -d "${_MRG_REPO_REAL}/.git" ] && _MRG_ENABLED=true
@@ -390,7 +397,7 @@ if [ "$TOOL_NAME" = "Bash" ] && [ -n "$COMMAND" ] \
       # 起動失敗・想定外の出力は許可でなく拒否に倒す (fail-closed)。
       _JERR="$(mktemp)"
       _MRG_RC=0
-      _MRG_RESULT="$(python3 "$_MRG_GUARD_PY" "$_MRG_REPO_REAL" ${_MRG_TARGET_ARGS[@]+"${_MRG_TARGET_ARGS[@]}"} <<<"$COMMAND" 2>"$_JERR")" || _MRG_RC=$?
+      _MRG_RESULT="$(python3 "$_MRG_GUARD_PY" "$_MRG_REPO_REAL" ${_MRG_TARGET_ARGS[@]+"${_MRG_TARGET_ARGS[@]}"} ${_MRG_CWD_ARGS[@]+"${_MRG_CWD_ARGS[@]}"} <<<"$COMMAND" 2>"$_JERR")" || _MRG_RC=$?
       if [ "$_MRG_RC" -ne 0 ] || { [ "$_MRG_RESULT" != "OK" ] && [ "$_MRG_RESULT" != "DENY" ]; }; then
         _MRG_NOTE="$(_judge_note "$_MRG_RC" "$_JERR")"
         rm -f "$_JERR"
@@ -401,7 +408,7 @@ if [ "$TOOL_NAME" = "Bash" ] && [ -n "$COMMAND" ] \
       rm -f "$_JERR"
       if [ "$_MRG_RESULT" = "DENY" ]; then
         echo "[pre-tool-use] 🚫 main repo destructive git op via Bash blocked: $(echo "$COMMAND" | head -c 200)" >&2
-        emit_decision "deny" "worktree Worker が主リポジトリ (${_CREWVIA_REPO}) に対して破壊的な git 操作を Bash 経由で実行しようとしました。worktree 内 (cwd: $(pwd)) で git 操作してください。"
+        emit_decision "deny" "worktree Worker が主リポジトリ (${_CREWVIA_REPO}) に対して破壊的な git 操作を Bash 経由で実行しようとしました。plan.sh pull が返した worktree_path 内 (cwd: ${_MRG_CWD:-$(pwd)}) で git 操作してください (主 checkout では checkout/commit 等をしない)。"
         exit 0
       fi
     fi

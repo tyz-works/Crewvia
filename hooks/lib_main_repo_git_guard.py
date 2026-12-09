@@ -41,10 +41,12 @@ $CREWVIA_REPO の変数表記、または主リポジトリの絶対パス) と�
 シェルへ渡されて実行されるため、見逃しを避けるためマスクせず元のコマンド文字列
 全体で判定する (フェイルセーフ: 検出漏れより誤検知の方が安全な方向)。
 
-既知の限界 (worker.md の明文化が一次防御である前提は変わらない):
+t001 (20261209-git-guard-cwd / knowledge/git-policy.md §17.17) で `--cwd` (hook 入力 JSON の .cwd) と
+evaluate_by_cwd() を追加し、cwd が主 checkout の素の git・二重引用符・相対パスの cd も止める (下の
+「t001」節)。以下は文字列判定そのものの限界 (解決できないときだけこちらに倒れる):
   - 変数に一度代入してから使う形 (`R=$CREWVIA_REPO_ROOT; cd $R && git ...`) は
     検出できない。
-  - 相対パスでの到達 (`cd ../../.. && git checkout ...`) は検出できない。
+  - 相対パスでの到達 (`cd ../../.. && git checkout ...`) は、.cwd が無いとき検出できない。
   - クォートの対応を厳密にパースしていない (エスケープされたクォート等は
     考慮しない) ベストエフォートのヒューリスティックである。
 
@@ -98,9 +100,15 @@ git 側は `-C` までの任意文字列で緩めるのではなく、cd/pushd �
 とみなし、同一文字列中の無関係な別コマンドの破壊的動詞と組み合わさって誤 DENY
 する新規の P1 型退行を避けるため (詳細は _OPERAND_PREFIX_RE のコメント参照)。
 
+t001 (§17.17): `--cwd <abs>` (stdin 形のみ) を渡すと、コマンドを語に割って cd / pushd / git -C /
+--git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で .claude/worktrees/ の外なら
+DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上書き)。解決できないとき (知らない変数・
+コマンド置換・.cwd 無し・git が先頭の語でない。`/usr/bin/git` のような basename が git の語は git として数える) は従来の文字列判定の答え。
+
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
 """
+import os
 import re
 import sys
 
@@ -222,7 +230,367 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
     return False
 
 
-def decide(command: str, repo_abs: str, target_dir: str = "") -> str:
+# ---------------------------------------------------------------------------
+# t001 (mission 20261209-git-guard-cwd / knowledge/git-policy.md §17.17):
+# 作業ディレクトリ (.cwd) とコマンド内の cd / -C を追って「その git が走るディレクトリ」を決める。
+#
+# 文字列判定 (上の has_main_repo_reference + DESTRUCTIVE_VERB_RE) はコマンド文字列に参照が
+# 無い素の `git checkout -b x` (作業ディレクトリが主 checkout のまま) を見逃し、
+# `cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit` (正当) を誤爆した。
+# ここではコマンドを引用符を意識して語に割り、cd / pushd / git -C / --git-dir / --work-tree で
+# 実効ディレクトリを追い、破壊的な git が anchor の配下で `.claude/worktrees/` の外で走るなら拒否する。
+#
+# 3 値: DENY / OK (全部解決でき anchor の外) / UNCERTAIN (解決できない・解釈しきれない)。
+# UNCERTAIN は従来の文字列判定に任せる (= 今までと同じ答え。cwd が無い・cd の行き先が変数・
+# コマンド置換のときは今までと変わらない)。
+# ---------------------------------------------------------------------------
+_DESTRUCTIVE_SUBCOMMANDS = frozenset(
+    {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash"})
+_LEADING_SKIP_WORDS = frozenset(
+    {"!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time",
+     "command", "builtin", "exec", "nohup"})
+_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+_VAR_RE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+
+OK_ = "OK"
+DENY_ = "DENY"
+UNCERTAIN_ = "UNCERTAIN"
+
+
+class _Parsed:
+    """tokens: ('seg', [words]) / ('push',) / ('pop',)。word = (text, resolved: bool)"""
+
+    def __init__(self):
+        self.tokens = []
+        self.ok = True  # False = 引用符の未閉じ等で解釈しきれない
+
+
+def _expand(text, known, quoted_single=False):
+    """$VAR / ${VAR} を known で展開。未知の変数・`$(`・バッククォートがあれば resolved=False。"""
+    if quoted_single:
+        return text, True
+    resolved = True
+    if '`' in text or '$(' in text:
+        resolved = False
+
+    def sub(m):
+        nonlocal resolved
+        name = m.group(1) or m.group(2)
+        if name in known and known[name]:
+            return known[name]
+        resolved = False
+        return m.group(0)
+    out = _VAR_RE.sub(sub, text)
+    if resolved and '$' in out:
+        resolved = False  # `$1` `$$` `$?` など
+    return out, resolved
+
+
+def _tokenize(command, known):
+    parsed = _Parsed()
+    words = []        # 現在の segment の語
+    buf = None        # 現在の語 (None = 語の途中でない)
+    res = True        # 現在の語が解決済みか
+    pending_heredocs = []
+    i, n = 0, len(command)
+
+    def end_word():
+        nonlocal buf, res
+        if buf is not None:
+            words.append((buf, res))
+        buf, res = None, True
+
+    def end_seg():
+        nonlocal words
+        end_word()
+        if words:
+            parsed.tokens.append(('seg', words))
+        words = []
+
+    def add(text, ok=True):
+        nonlocal buf, res
+        buf = (buf or '') + text
+        if not ok:
+            res = False
+
+    while i < n:
+        ch = command[i]
+        if ch in ' \t':
+            end_word(); i += 1
+        elif ch == '\n':
+            end_seg(); i += 1
+            while pending_heredocs:  # ヒアドキュメントの本文は読み飛ばす
+                delim, strip_tabs = pending_heredocs.pop(0)
+                while i < n:
+                    j = command.find('\n', i)
+                    line = command[i:] if j < 0 else command[i:j]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip('\t') if strip_tabs else line) == delim:
+                        break
+        elif ch == '\\':
+            if i + 1 < n:
+                if command[i + 1] != '\n':
+                    add(command[i + 1])
+                i += 2
+            else:
+                i += 1
+        elif ch == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                parsed.ok = False; break
+            add(command[i + 1:j]); i = j + 1
+            if buf is None:
+                buf = ''
+        elif ch == '"':
+            j = i + 1
+            seg = []
+            while j < n and command[j] != '"':
+                if command[j] == '\\' and j + 1 < n and command[j + 1] in '"\\$`\n':
+                    seg.append(command[j + 1] if command[j + 1] != '\n' else ''); j += 2
+                    continue
+                if command[j] == '$' and command[j + 1:j + 2] == '(':  # 置換の中は丸ごと
+                    depth, k = 0, j + 1
+                    while k < n:
+                        if command[k] == '(':
+                            depth += 1
+                        elif command[k] == ')':
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        k += 1
+                    seg.append(command[j:k + 1]); j = k + 1
+                    continue
+                seg.append(command[j]); j += 1
+            if j >= n:
+                parsed.ok = False; break
+            text, ok = _expand(''.join(seg), known)
+            add(text, ok)
+            if buf is None:
+                buf = ''
+            i = j + 1
+        elif ch == '$':
+            if command[i + 1:i + 2] == '(':
+                depth, k = 0, i + 1
+                while k < n:
+                    if command[k] == '(':
+                        depth += 1
+                    elif command[k] == ')':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k += 1
+                add(command[i:k + 1], ok=False); i = k + 1
+            else:
+                m = _VAR_RE.match(command, i)
+                if m:
+                    text, ok = _expand(m.group(0), known)
+                    add(text, ok); i = m.end()
+                else:
+                    add('$', ok=False); i += 1
+        elif ch == '`':
+            j = command.find('`', i + 1)
+            if j < 0:
+                parsed.ok = False; break
+            add(command[i:j + 1], ok=False); i = j + 1
+        elif ch == '#' and buf is None:
+            j = command.find('\n', i)
+            i = n if j < 0 else j
+        elif ch in ';|':
+            end_seg(); i += 1
+        elif ch == '&':
+            prev = command[i - 1] if i > 0 else ''
+            nxt = command[i + 1] if i + 1 < n else ''
+            if prev in '<>' or nxt == '>':
+                add('&'); i += 1  # `2>&1` / `&>file` はリダイレクト
+            else:
+                end_seg(); i += 1
+        elif ch == '(':
+            end_seg(); parsed.tokens.append(('push',)); i += 1
+        elif ch == ')':
+            end_seg(); parsed.tokens.append(('pop',)); i += 1
+        elif ch == '<' and command[i:i + 2] == '<<' and command[i:i + 3] != '<<<':
+            j = i + 2
+            strip_tabs = command[j:j + 1] == '-'
+            if strip_tabs:
+                j += 1
+            while j < n and command[j] in ' \t':
+                j += 1
+            k = j
+            delim = []
+            quote = None
+            while k < n and (quote or command[k] not in ' \t\n;&|()<>'):
+                if command[k] in '\'"' and quote in (None, command[k]):
+                    quote = None if quote else command[k]
+                else:
+                    delim.append(command[k])
+                k += 1
+            pending_heredocs.append((''.join(delim), strip_tabs))
+            end_word(); i = k
+        else:
+            add(ch); i += 1
+    end_seg()
+    if pending_heredocs:
+        pass  # 本文が無い (here-string 風の入力など)。読み飛ばす物が無いだけ
+    return parsed
+
+
+def _abs(path, cur):
+    """path を cur 基準で正規化。cur が None で path が相対なら None。"""
+    path = os.path.expanduser(path) if path.startswith('~') else path
+    if not os.path.isabs(path):
+        if cur is None:
+            return None
+        path = os.path.join(cur, path)
+    return os.path.realpath(path)
+
+
+def _in_main_checkout(path, anchors):
+    rp = os.path.realpath(path)
+    for a in anchors:
+        if rp == a or rp.startswith(a + '/'):
+            wt = a + '/.claude/worktrees'
+            if rp == wt or rp.startswith(wt + '/'):
+                continue
+            return True
+    return False
+
+
+def _git_effective_dir(words, cur):
+    """words (git の後ろ) から (サブコマンド, その引数, 実効ディレクトリ or None) を返す。"""
+    eff, eff_known = cur, cur is not None
+    git_dir = work_tree = None
+    unresolved = False
+    i = 0
+    while i < len(words):
+        w, ok = words[i]
+        if w == '-C' and i + 1 < len(words):
+            v, vok = words[i + 1]
+            nxt = _abs(v, eff) if vok else None
+            if nxt is None:
+                unresolved = True
+            else:
+                eff = nxt
+            i += 2
+        elif w in ('-c', '--exec-path', '--namespace') and i + 1 < len(words):
+            i += 2
+        elif w.startswith('--git-dir=') or w == '--git-dir':
+            v, vok = (w.split('=', 1)[1], ok) if '=' in w else (words[i + 1] if i + 1 < len(words) else ('', False))
+            git_dir = _abs(v, eff) if vok else None
+            if git_dir is None:
+                unresolved = True
+            i += 1 if '=' in w else 2
+        elif w.startswith('--work-tree=') or w == '--work-tree':
+            v, vok = (w.split('=', 1)[1], ok) if '=' in w else (words[i + 1] if i + 1 < len(words) else ('', False))
+            work_tree = _abs(v, eff) if vok else None
+            if work_tree is None:
+                unresolved = True
+            i += 1 if '=' in w else 2
+        elif w.startswith('-'):
+            i += 1
+        else:
+            break
+    sub = words[i][0] if i < len(words) else ''
+    rest = [x[0] for x in words[i + 1:]]
+    if work_tree:
+        eff = work_tree
+    elif git_dir:
+        eff = os.path.dirname(git_dir) if os.path.basename(git_dir) == '.git' else git_dir
+    if unresolved:
+        eff = None
+    return sub, rest, eff
+
+
+def _is_git_word(word):
+    """`git` か、パスで書いた git (`/usr/bin/git` / `./git`) なら True。"""
+    return word == 'git' or ('/' in word and os.path.basename(word) == 'git')
+
+
+def _is_destructive(sub, rest):
+    if sub in _DESTRUCTIVE_SUBCOMMANDS:
+        return True
+    if sub == 'branch' and any(r == '-D' or (r.startswith('-') and not r.startswith('--') and 'D' in r) for r in rest):
+        return True
+    if sub == 'worktree' and rest and rest[0] == 'add':
+        return True
+    return False
+
+
+def evaluate_by_cwd(command, anchors, cwd, known):
+    """DENY / OK / UNCERTAIN を返す。anchors は realpath 済みの主 checkout の集合。"""
+    parsed = _tokenize(command, known)
+    if not parsed.ok:
+        return UNCERTAIN_
+    # git の対象を env で変える形 (GIT_DIR= / GIT_WORK_TREE= / GIT_INDEX_FILE= の代入・export) は追わない。
+    # 評価器の「実効ディレクトリ」と git の本当の対象がずれるので、OK で文字列判定を上書きしない。
+    if re.search(r'\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)\b', command):
+        return UNCERTAIN_
+    # コマンド置換 ($(...) / バッククォート) の中の git はこの評価器では追わない。従来の文字列判定
+    # (置換があればクォートを剥がさず元の文字列で見る = 検出漏れより誤検知) に任せる。
+    if _has_command_substitution_outside_single_quotes(command) \
+            and re.search(r'(?:\$\(|`).*\bgit\b', command, re.S):
+        return UNCERTAIN_
+    cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
+    stack = []
+    handled_git = 0
+    all_git = 0
+    uncertain = False
+    for tok in parsed.tokens:
+        if tok[0] == 'push':
+            stack.append(cur); continue
+        if tok[0] == 'pop':
+            cur = stack.pop() if stack else None
+            continue
+        words = tok[1]
+        # `/usr/bin/git` のようにパスで書いた git も git として数える (先頭の語の basename)。
+        all_git += sum(1 for w, _ in words if _is_git_word(w))
+        k = 0
+        while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
+            k += 1
+        if k >= len(words):
+            continue
+        head = words[k][0]
+        args = words[k + 1:]
+        if head in ('cd', 'pushd'):
+            pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
+            if not pos:
+                cur = _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
+            else:
+                t, ok = pos[0]
+                cur = _abs(t, cur) if (ok and t != '-') else None
+        elif head == 'popd':
+            cur = None
+        elif _is_git_word(head):
+            handled_git += 1
+            sub, rest, eff = _git_effective_dir(args, cur)
+            if not _is_destructive(sub, rest):
+                continue
+            if eff is None:
+                uncertain = True
+            elif _in_main_checkout(eff, anchors):
+                return DENY_
+    if uncertain or handled_git != all_git:
+        return UNCERTAIN_
+    return OK_
+
+
+def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
+    # 1) 作業ディレクトリと cd / -C を追った判定 (§17.17)。DENY は確定。OK は「破壊的な git が全部
+    #    解決でき、どれも主 checkout の外」のとき確定 (文字列判定の誤爆 P3-2 を消す)。
+    anchors = [os.path.realpath(repo_abs)]
+    known = {"CREWVIA_REPO_ROOT": repo_abs, "CREWVIA_REPO": repo_abs}
+    if target_dir:
+        anchors.append(os.path.realpath(target_dir))
+        known["TARGET_DIR"] = target_dir
+    verdict = evaluate_by_cwd(command, anchors, cwd, known)
+    if verdict == DENY_:
+        return "DENY"
+    if verdict == OK_:
+        return "OK"
+    # 2) 解決できない・解釈しきれないときは従来の文字列判定 (今までと同じ答え)
+    return _decide_by_string(command, repo_abs, target_dir)
+
+
+def _decide_by_string(command: str, repo_abs: str, target_dir: str = "") -> str:
     if _has_command_substitution_outside_single_quotes(command):
         # クォート外 (またはダブルクォート内) のコマンド置換はクォートマスクを
         # 素通りして実際にシェルへ渡されるため、見逃しを避けて元の文字列で判定する
@@ -241,6 +609,14 @@ def main() -> int:
     # 2 引数 (repo_abs) + stdin = command を stdin から読む (hook 用。argv は 128KB で E2BIG)。
     # 3 引数 (command repo_abs) は互換のため残す。
     target_dir = ""
+    cwd = ""
+    if "--cwd" in sys.argv:
+        # `--cwd <abs>` (stdin 形のときだけ。hook の入力 JSON の .cwd。無ければ付けない)。値が無ければ拒否側に倒す
+        i = sys.argv.index("--cwd")
+        if i + 1 >= len(sys.argv):
+            return 2
+        cwd = sys.argv[i + 1]
+        del sys.argv[i:i + 2]
     if "--target-dir" in sys.argv:
         # `--target-dir <abs>` (stdin 形のときだけ。hook が target の Worker に付ける)。値が無ければ拒否側に倒す
         i = sys.argv.index("--target-dir")
@@ -257,7 +633,7 @@ def main() -> int:
         print("OK")
         return 0
     command, repo_abs = sys.argv[1], sys.argv[2]
-    print(decide(command, repo_abs, target_dir))
+    print(decide(command, repo_abs, target_dir, cwd))
     return 0
 
 

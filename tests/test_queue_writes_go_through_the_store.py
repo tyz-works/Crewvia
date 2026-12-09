@@ -179,10 +179,11 @@ ALLOWED_WRITES: dict[tuple[str, str], tuple[int, str]] = {
                                  "一致すれば approved_head 行を、食い違えば再レビューが要る旨をその Result の一時ファイルに追記する (3 箇所。同じ mktemp ファイル・queue / registry ではない)"),
     ('review-plan.sh', '<bash>'): (6, "plan_review.md / plan_review.verdict の tmp+mv と reviewer ログ。書き手 1 者で run_id で鮮度を"
                                      "確かめる読み手がいる (§5.1 の「寄せない」)"),
-    ('start.sh', '<bash>'): (7, "Worker の settings / prompt の一時ファイルと refusals.log (registry/start-sh)。queue の状態を書かない。"
+    ('start.sh', '<bash>'): (9, "Worker の settings / prompt の一時ファイルと refusals.log (registry/start-sh)。queue の状態を書かない。"
+                                 "target の Worker の system-prompt.md (registry/workers/<名前>/・gitignored。git-policy §17.9 S3) と旧版の残した crewvia-worker-*.json の撤去 (rm)。"
                                  "起動時の 1 者。モデルの段上げ PR-2: spawn が失敗しても model.json は消さない (attempt 8)・退避・復元 (mktemp / cp) も印の一時ファイルも持たない。"
                                  "書き込みの本体 (model.json の作成) は lib_worker_model.py record を通る"),
-    ('start.sh', '<module>'): (4, "Worker の `.claude/settings` (target_dir 側) を書く。queue / registry の外"),
+    ('start.sh', '<module>'): (4, "Worker の settings (registry/workers/<名前>/claude-settings.json。§17.9 S2 以降 target 側には書かない) と、crewvia 本体の Worker の `.claude/settings.local.json` を書く。queue の状態の外"),
     ('migrate-local-config.sh', '<bash>'): (9, "config/ の移行スクリプト (手動で 1 回走らせる)。書き先は config/crewvia.local.yaml・共通 config の復元・"
                                                "退避先 ~/crewvia-local-migrate-<時刻>/ (手元版・差分・dump) と stdout/stderr の捨て先だけで、"
                                                "queue / registry の状態は書かない。失敗時は退避から元に戻せる (machine-local-config §5)"),
@@ -191,7 +192,7 @@ ALLOWED_WRITES: dict[tuple[str, str], tuple[int, str]] = {
     ('benchmark-ctx.sh', '<bash>'): (11, "ベンチマーク専用 (CREWVIA_BENCH_MODE)。`assignments/<agent>.restarting` は中身のない存在だけの印"
                                           " (§5.1 の「寄せない」)"),
     ('benchmark-ctx.sh', '<module>'): (2, "ベンチマーク専用。Worker の settings を書く (queue の外)"),
-    ('cleanup-target-dir.sh', '<bash>'): (2, "target_dir 側の Worker settings の撤去。queue の外"),
+    ('cleanup-target-dir.sh', '<bash>'): (1, "target_dir 側の Worker settings の撤去。queue の外"),
     ('log_to_obsidian.sh', '<bash>'): (1, R_DIR + " (~/obsidian の出力先。queue の外)"),
     ('log_to_obsidian.sh', '<module>'): (1, "~/obsidian への mission ログ。queue の外"),
     ('setup-new-env.sh', '<bash>'): (3, "セットアップ時の settings.json の書き換え (backup → sed -i → mv)。1 回きりの人手の作業で、queue の外"),

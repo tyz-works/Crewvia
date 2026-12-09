@@ -116,6 +116,12 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 (`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
 主 checkout を使う)。言えなければ主 checkout (DENY の側)。cd / git -C の行き先がフック時点で無くても位置はそこに移す
 (前の段の git worktree add / clone / init が実行時に作りうる。無い場所は「worktree だと言えない」= DENY の側。§17.20.4)。
+§17.21 (P3-c): 主 checkout の git dir を別の場所に結び付ける git は、破壊的な動詞でなくてもそれ自体を主 checkout を
+壊しうる操作として DENY (_binds_main_git_dir: init / clone の --separate-git-dir (省略形も)・行き先が主 checkout / その
+git dir の init・--git-dir=<主 checkout の git dir> と init / worktree / config・core.worktree / core.bare の書き込み)。
+破壊的な動詞の位置は repo と --work-tree の両方を見る。_is_linked_worktree_under は .git ファイルの指し先も見る
+(主 checkout の git dir そのものを指す .git の下は worktree ではない)。行き先を決められないとき (.cwd 無しの相対・
+包み) は文字列判定の string_binds_git_dir が DENY。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -139,6 +145,31 @@ DESTRUCTIVE_VERB_RE = re.compile(
     r'|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*-D\b'
     r'|\bgit\b[^|;&\n]*\bworktree\b[^|;&\n]*\badd\b'
 )
+
+# t001 (20261209-git-guard-separate-git-dir / §17.21): 文字列判定の「結び付け」。主 checkout の git dir を別の場所に
+# 結び付けうる git (init / clone の --separate-git-dir (省略形を含む)・config の core.worktree / core.bare の書き込み) を、
+# 行き先を解決せずに拒否する。評価器が行き先を決められないとき (.cwd 無しの相対パス・包み `env git …`・展開) にだけ
+# 効く (評価器が決められれば評価器の答え)。区切りは DESTRUCTIVE_VERB_RE と同じ (| ; & 改行)。
+_SEGMENT_SPLIT_RE = re.compile(r'[|;&\n]')
+_SEPARATE_GIT_DIR = '--separate-git-dir'
+
+
+def string_binds_git_dir(text: str) -> bool:
+    """text (クォートを剥がした後のコマンド文字列でよい) に、主 checkout の git dir を結び付けうる git があるか。"""
+    for seg in _SEGMENT_SPLIT_RE.split(text):
+        words = seg.split()
+        if not any(w == 'git' or w.endswith('/git') for w in words):
+            continue
+        for w in words:
+            key = w.split('=', 1)[0]
+            if key.startswith('--') and len(key) >= 4 and _SEPARATE_GIT_DIR.startswith(key):
+                return True
+        lowered = [w.lower() for w in words]
+        if 'config' in lowered and any(w in ('core.worktree', 'core.bare') for w in lowered) \
+                and not any(w in ('--get', '--get-all', '--get-regexp', '-l', '--list', 'get', 'list') for w in lowered):
+            return True
+    return False
+
 
 # t005 [P1]: 主リポジトリへの参照は、その直前が「操作対象を指定する構文」の
 # 場合のみ「main repo を操作対象にしている」とみなす。単に文字列中のどこかに
@@ -465,6 +496,47 @@ def _abs(path, cur):
     return os.path.realpath(path)
 
 
+def _main_git_dirs(anchor):
+    """t001 (20261209-git-guard-separate-git-dir / §17.21): anchor (主 checkout) の git dir の realpath の集合。
+    `<anchor>/.git` そのもの (ディレクトリ)。`.git` が `gitdir: ` のファイルなら指し先も入れる (読めなければ足さない)。"""
+    dotgit = anchor + '/.git'
+    out = {os.path.realpath(dotgit)}
+    if os.path.isfile(dotgit) and not os.path.islink(dotgit):
+        target = _read_gitdir_file(dotgit)
+        if target:
+            out.add(target)
+    return out
+
+
+def _read_gitdir_file(dotgit):
+    """`gitdir: <path>` のファイルなら指し先の realpath (相対はファイルの置き場所基準)。読めない・形が違えば None。"""
+    try:
+        with open(dotgit, 'rb') as f:
+            data = f.read(4096)
+    except OSError:
+        return None
+    if not data.startswith(b'gitdir: '):
+        return None
+    line = data[len(b'gitdir: '):].split(b'\n', 1)[0].rstrip(b'\r')
+    if not line:
+        return None
+    try:
+        target = os.fsdecode(line)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return os.path.realpath(os.path.join(os.path.dirname(dotgit), target))
+
+
+def _is_main_git_dir(path, anchors):
+    """t001 (§17.21): path (realpath 済みでなくてよい) が主 checkout の git dir か、その中か。"""
+    rp = os.path.realpath(path)
+    for a in anchors:
+        for g in _main_git_dirs(a):
+            if rp == g or rp.startswith(g + '/'):
+                return True
+    return False
+
+
 def _is_linked_worktree_under(rp, anchor):
     """t001 (20261209-git-guard-worktree-root / §17.20): rp で git が使うのが anchor の `.claude/worktrees` の下の
     linked worktree だと言えるときだけ True。
@@ -475,7 +547,12 @@ def _is_linked_worktree_under(rp, anchor):
     ディレクトリでない・`.git` が読めない・ディレクトリ (入れ子の clone) なら「言えない」= False。
     パスの文字列 (`.claude/worktrees/` で始まるか) だけでは決めない: worktree の root でない場所
     (`.claude/worktrees` そのもの・`<mission>` の中間・worktree を消した後の残り) では git は親をたどって
-    主 checkout を見つける。"""
+    主 checkout を見つける。
+
+    t001 (20261209-git-guard-separate-git-dir / §17.21): `.git` ファイルの指し先も見る。主 checkout の git dir
+    そのもの (`git init --separate-git-dir=<anchor>/.git <dir>` が作る形)、またはその中の
+    `worktrees/<名前>` 以外を指していれば、そこで動く git は主 checkout の HEAD・index を使う = False。
+    指し先が読めなければ False。主 checkout の git dir の外 (独立の repo の git dir) を指すなら今までどおり True。"""
     wt = anchor + '/.claude/worktrees'
     if not rp.startswith(wt + '/') or not os.path.isdir(rp):
         return False
@@ -485,12 +562,17 @@ def _is_linked_worktree_under(rp, anchor):
         if os.path.lexists(dotgit):
             if not d.startswith(wt + '/') or os.path.islink(dotgit) or not os.path.isfile(dotgit):
                 return False
-            try:
-                with open(dotgit, 'rb') as f:
-                    head = f.read(8)
-            except OSError:
+            target = _read_gitdir_file(dotgit)
+            if target is None:
                 return False
-            return head == b'gitdir: '
+            for g in _main_git_dirs(anchor):
+                if target == g:
+                    return False
+                if target.startswith(g + '/'):
+                    tail = target[len(g) + 1:]
+                    if not (tail.startswith('worktrees/') and tail.count('/') == 1 and len(tail) > len('worktrees/')):
+                        return False
+            return True
         d = os.path.dirname(d)
     return False
 
@@ -508,8 +590,17 @@ def _in_main_checkout(path, anchors):
 
 
 def _git_effective_dir(words, cur):
-    """words (git の後ろ) から (サブコマンド, その引数, 実効ディレクトリ or None) を返す。"""
-    eff, eff_known = cur, cur is not None
+    """words (git の後ろ) を読む。返り値は _GitCall。
+
+    - sub / rest / rest_words: サブコマンド・その引数 (rest_words は (text, resolved) の組)
+    - base: -C を当てた後の位置 (git が repo を探し始める位置。--git-dir / --work-tree は当てない)。決まらなければ None
+    - git_dir / work_tree: --git-dir / --work-tree の realpath (無ければ None)
+    - places: git が触る repo と作業ツリーの位置。repo = git_dir があればその持ち主 (`.git` なら親)、無ければ base。
+      作業ツリー = work_tree (指定されたとき)。t001 (§17.21): --work-tree だけを外へ向けても repo は base から探される
+      (`cd <主 checkout> && git --work-tree=/tmp/x checkout y` は主 checkout の HEAD を動かす) ので、両方を見る。
+      どれかが決まらなければ None。
+    - eff: 互換のための代表の位置 (work_tree > git_dir の持ち主 > base)。決まらなければ None。"""
+    eff = cur
     git_dir = work_tree = None
     unresolved = False
     i = 0
@@ -541,15 +632,174 @@ def _git_effective_dir(words, cur):
             i += 1
         else:
             break
-    sub = words[i][0] if i < len(words) else ''
-    rest = [x[0] for x in words[i + 1:]]
-    if work_tree:
-        eff = work_tree
-    elif git_dir:
-        eff = os.path.dirname(git_dir) if os.path.basename(git_dir) == '.git' else git_dir
+    call = _GitCall()
+    call.sub = words[i][0] if i < len(words) else ''
+    call.rest_words = list(words[i + 1:])
+    call.rest = [x[0] for x in call.rest_words]
+    call.git_dir, call.work_tree = git_dir, work_tree
+    call.base = None if unresolved else eff
     if unresolved:
-        eff = None
-    return sub, rest, eff
+        call.places = call.eff = None
+        return call
+    repo = (os.path.dirname(git_dir) if os.path.basename(git_dir) == '.git' else git_dir) if git_dir else eff
+    call.places = None if repo is None else [repo] + ([work_tree] if work_tree else [])
+    call.eff = work_tree or repo
+    return call
+
+
+class _GitCall:
+    sub = ''
+    rest = ()
+    rest_words = ()
+    base = None
+    git_dir = None
+    work_tree = None
+    places = None
+    eff = None
+
+
+def _option_matches(word, name, min_len):
+    """`word` が長いオプション `name` (git の parse-options は一意な前方一致の省略を受け付ける) か。
+    `--name=v` / `--name` / `--na=v` の形。min_len は省略を認める最短の長さ (曖昧でも拒否の側に倒すので短めでよい)。"""
+    if not word.startswith('--'):
+        return False
+    key = word.split('=', 1)[0]
+    return len(key) >= min_len and name.startswith(key)
+
+
+_CONFIG_BINDING_KEYS = frozenset({"core.worktree", "core.bare"})
+_CONFIG_READ_WORDS = frozenset(
+    {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool",
+     "-l", "--list", "get", "list"})
+
+
+def _binds_main_git_dir(call, anchors):
+    """t001 (20261209-git-guard-separate-git-dir / §17.21): この git の呼び出しが主 checkout の git dir を別の場所に
+    結び付ける (または主 checkout の git dir の性質を変えて作業ツリーとの結び付きを変える) か。
+
+    DENY_ = 結び付ける / UNCERTAIN_ = 行き先が決まらない / None = 結び付けない。洗い出しは §17.21 の表:
+      - `git init` / `git clone` の `--separate-git-dir[=]<p>` (省略形 `--sep=` も) が主 checkout の git dir (の中) を指す
+      - `git init [<dir>]` の行き先 (引数が無ければ実効の位置) が主 checkout そのもの・その git dir (の中)
+        (`git init --bare <anchor>/.git` は core.bare=true を書く。`cd <anchor> && git init --bare` も同じ)
+      - `--git-dir=<主 checkout の git dir>` と組み合わせた init / worktree / config の書き込み
+        (`git --git-dir=<anchor>/.git --work-tree=/x init` は core.worktree を書く)
+      - `git config` の core.worktree / core.bare の書き込みで、書き先が主 checkout の config
+        (主 checkout・その linked worktree (共通の config) から・`--file <anchor>/.git/...`)"""
+    sub = call.sub
+    git_dir_is_main = call.git_dir is not None and _is_main_git_dir(call.git_dir, anchors)
+    if sub in ('init', 'clone'):
+        words = call.rest_words
+        k = 0
+        targets = []
+        while k < len(words):
+            w, ok = words[k]
+            if _option_matches(w, '--separate-git-dir', 4):
+                if '=' in w:
+                    v, vok = w.split('=', 1)[1], ok
+                    k += 1
+                elif k + 1 < len(words):
+                    v, vok = words[k + 1]
+                    k += 2
+                else:
+                    return UNCERTAIN_
+                p = _abs(v, call.base) if (vok and v) else None
+                if p is None:
+                    return UNCERTAIN_
+                if _is_main_git_dir(p, anchors):
+                    return DENY_
+                continue
+            if not ok:
+                return UNCERTAIN_
+            if sub == 'init' and not w.startswith('-'):
+                targets.append(w)
+            k += 1
+        if sub == 'clone':
+            return None
+        if git_dir_is_main:
+            return DENY_
+        # init の行き先。オプションの値 (-b <名前> 等) も行き先の候補として見る (拒否の側に倒すだけ)
+        if not targets:
+            targets_abs = [call.base] if call.git_dir is None else []
+        else:
+            targets_abs = [_abs(t, call.base) for t in targets]
+        for t in targets_abs:
+            if t is None:
+                return UNCERTAIN_
+            for a in anchors:
+                if os.path.realpath(t) == a:
+                    return DENY_
+            if _is_main_git_dir(t, anchors):
+                return DENY_
+        return None
+    if sub == 'worktree' and git_dir_is_main:
+        return DENY_
+    if sub == 'config':
+        rest = call.rest
+        if not any(r.lower() in _CONFIG_BINDING_KEYS for r in rest):
+            return None
+        if any(r in _CONFIG_READ_WORDS for r in rest):
+            return None
+        if any(not ok for _w, ok in call.rest_words):
+            return UNCERTAIN_
+        files = []
+        k = 0
+        while k < len(rest):
+            r = rest[k]
+            if r in ('-f', '--file') and k + 1 < len(rest):
+                files.append(rest[k + 1]); k += 2; continue
+            if r.startswith('--file='):
+                files.append(r.split('=', 1)[1])
+            k += 1
+        if files:
+            for f in files:
+                p = _abs(f, call.base)
+                if p is None:
+                    return UNCERTAIN_
+                if _is_main_git_dir(p, anchors):
+                    return DENY_
+            return None
+        if any(r in ('--global', '--system', '--blob') or r.startswith('--blob=') for r in rest):
+            return None
+        if git_dir_is_main:
+            return DENY_
+        repo = call.git_dir or call.base
+        if repo is None:
+            return UNCERTAIN_
+        # 主 checkout の中、またはその linked worktree の中 (config は共通 = 主 checkout の .git/config に書かれる)
+        rp = os.path.realpath(repo)
+        if any(rp == a or rp.startswith(a + '/') for a in anchors):
+            gd = _discover_git_dir(rp)
+            if gd is None or _is_main_git_dir(gd, anchors) or _is_main_git_dir(_common_dir(gd), anchors):
+                return DENY_
+        return None
+    return None
+
+
+def _discover_git_dir(rp):
+    """rp から上へたどって最初の `.git` の git dir (ディレクトリならそれ・`gitdir:` のファイルなら指し先)。読めなければ None。"""
+    d = rp
+    while True:
+        dotgit = os.path.join(d, '.git')
+        if os.path.lexists(dotgit):
+            if os.path.isdir(dotgit) and not os.path.islink(dotgit):
+                return os.path.realpath(dotgit)
+            if os.path.isfile(dotgit) and not os.path.islink(dotgit):
+                return _read_gitdir_file(dotgit)
+            return None
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _common_dir(gd):
+    """linked worktree の git dir なら `commondir` の指し先 (読めなければ gd のまま)。"""
+    try:
+        with open(os.path.join(gd, 'commondir'), encoding='utf-8') as f:
+            line = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return gd
+    return os.path.realpath(os.path.join(gd, line)) if line else gd
 
 
 def _is_git_word(word):
@@ -809,7 +1059,13 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         # (引用の中身も・展開後も) つないで当てるので文字列判定の集合より広い (= 漏れが無い)。評価器自身の
         # 「破壊的」(_is_destructive) に当たらないのにこれに当たる segment が主 checkout (または決まらない場所) で
         # 動くなら、評価器は答えを出さず UNCERTAIN (= 文字列判定の答え)。DENY は足さない (誤爆を増やさない)。
-        string_destructive = bool(DESTRUCTIVE_VERB_RE.search(' '.join(w for w, _ in words)))
+        seg_text = ' '.join(w for w, _ in words)
+        string_destructive = bool(DESTRUCTIVE_VERB_RE.search(seg_text))
+        # §17.21: 文字列判定の「結び付け」(string_binds_git_dir) も文字列判定の集合に入る。git が先頭の segment では
+        # 評価器自身が同じ語 (init / clone の --separate-git-dir・config の core.worktree / core.bare) を
+        # _binds_main_git_dir で行き先まで確かめるので、食い違いの印には足さない (足すと主 checkout で
+        # 独立の repo を作る init まで UNCERTAIN = 文字列判定の DENY になる)。git でない先頭 (env git … 等の包み) では足す。
+        string_binding = string_binds_git_dir(seg_text)
         cur_before = cur
         k = 0
         while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
@@ -818,9 +1074,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             continue
         head = words[k][0]
         args = words[k + 1:]
-        if not _is_git_word(head) and string_destructive \
+        if not _is_git_word(head) and (string_destructive or string_binding) \
                 and (cur_before is None or _in_main_checkout(cur_before, anchors)):
             uncertain = True
+        if not _is_git_word(head) and string_binding:
+            uncertain = True  # 包みの中の結び付けは行き先を追えない (どこで動いても主 checkout の git dir を指しうる)
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -835,14 +1093,22 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         elif head == 'popd':
             cur = None
         elif _is_git_word(head):
-            sub, rest, eff = _git_effective_dir(args, cur)
-            if not _is_destructive(sub, rest):
-                if string_destructive and (eff is None or _in_main_checkout(eff, anchors)):
+            call = _git_effective_dir(args, cur)
+            # §17.21: 主 checkout の git dir を結び付ける git は、破壊的な動詞でなくてもそれ自体が主 checkout を壊しうる
+            bind = _binds_main_git_dir(call, anchors)
+            if bind == DENY_:
+                return DENY_
+            if bind == UNCERTAIN_:
+                uncertain = True
+            places = call.places
+            in_main = places is None or any(_in_main_checkout(p, anchors) for p in places)
+            if not _is_destructive(call.sub, call.rest):
+                if string_destructive and in_main:
                     uncertain = True
                 continue
-            if eff is None:
+            if places is None:
                 uncertain = True
-            elif _in_main_checkout(eff, anchors):
+            elif in_main:
                 return DENY_
     if uncertain:
         return UNCERTAIN_
@@ -878,6 +1144,9 @@ def _decide_by_string(command: str, repo_abs: str, target_dir: str = "") -> str:
     else:
         check_cmd = mask_quotes(command)
 
+    # §17.21: 主 checkout の git dir を結び付けうる git は、参照の有無に関わらず拒否 (評価器が決められなかったときだけここに来る)
+    if string_binds_git_dir(check_cmd):
+        return "DENY"
     if not has_main_repo_reference(check_cmd, repo_abs, target_dir):
         return "OK"
     if DESTRUCTIVE_VERB_RE.search(check_cmd):

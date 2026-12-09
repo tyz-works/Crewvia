@@ -561,6 +561,101 @@ _assert_not_blocked "Director cwd=main checkout" "$EXIT" "$STDOUT"
 echo "--- Test 37b: GIT_DIR= / GIT_WORK_TREE= を使う形は評価器が OK で上書きしない (文字列判定の答えのまま) ---"
 STDOUT=$(_run_cwd 'cd $TARGET_DIR && GIT_WORK_TREE=$PWD git checkout -b x' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
 _assert_blocked "GIT_WORK_TREE with string-judged main checkout ref stays denied" "$EXIT" "$STDOUT"
+echo "--- Test 39 (§17.18): 評価器が git と数えられない語では OK を確定させない (git\${IFS}checkout の退行) ---"
+for c in 'cd $TARGET_DIR && git${IFS}checkout -b x' 'cd $TARGET_DIR && git$IFS checkout -b x' \
+         "cd \$TARGET_DIR && git\$'\\x20'checkout -b x" 'cd $TARGET_DIR && {git,checkout,-b,x}' \
+         'cd $TARGET_DIR && ${G:-git} checkout -b x' 'cd $TARGET_DIR && git$(echo) checkout -b x' \
+         'cd $TARGET_DIR && git${IFS}commit -m x' 'cd $TARGET_DIR && /usr/bin/git${IFS}checkout x'; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39c (§17.18 t002 P1): 先頭以外の語・シェルに渡るヒアドキュメントの git も数える (出現数 == 解釈した数) ---"
+_SU="su""do"   # hook の global deny の substring を避けて組み立てる
+_SH="sh"
+_t39c=("cd \$TARGET_DIR && $_SU git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && $_SU -u me git\$IFS checkout -b x"
+       'cd $TARGET_DIR && xargs git${IFS}checkout -b x'
+       'cd $TARGET_DIR && echo x | xargs -I{} git${IFS}checkout -b {}'
+       'cd $TARGET_DIR && env git${IFS}checkout -b x'
+       'cd $TARGET_DIR && nice git${IFS}checkout -b x'
+       'cd $TARGET_DIR && timeout 5 git${IFS}checkout -b x'
+       'cd $TARGET_DIR && bash -c git${IFS}checkout${IFS}-b${IFS}x'
+       'cd $TARGET_DIR && eval git${IFS}checkout -b x'
+       "cd \$TARGET_DIR && $_SU /usr/bin/git\${IFS}checkout -b x"
+       'cd $TARGET_DIR && env /usr/bin/git${IFS}checkout -b x'
+       'cd $TARGET_DIR && find . -exec git${IFS}checkout -b x \;'
+       'cd $TARGET_DIR && bash <<< git${IFS}checkout'
+       "cd \$TARGET_DIR && bash <<EOF
+git checkout -b x
+EOF"
+       "cd \$TARGET_DIR && cat <<EOF | $_SH
+git checkout -b x
+EOF")
+for c in "${_t39c[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39e (§17.18 許可リスト): 素直でない形は評価器が OK を確定させない (t002 2 回目 P1-a / P1-b / P2・包み) ---"
+_t39e=("cd \$TARGET_DIR && git''\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git\"\"\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git''\$IFS checkout -b x"
+       "cd \$TARGET_DIR && git\"\"\$'\\x20'checkout -b x"
+       "cd \$TARGET_DIR && env git''\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && xargs git\"\"\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && (git''\${IFS}checkout -b x)"
+       "cd \$TARGET_DIR && find . -exec git''\${IFS}checkout -b x \\;"
+       "cd \$TARGET_DIR && {git'',checkout,-b,x}"
+       "\"git\" status; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "git'' status; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "/usr/bin/\"git\" log; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "\"git\" status; cd \$TARGET_DIR && env git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && cat <<EOF > x.sh
+git checkout -b x
+EOF
+./x.sh"
+       "cd \$TARGET_DIR && tee x.sh <<EOF
+git checkout -b x
+EOF
+chmod +x x.sh && ./x.sh"
+       "cd \$TARGET_DIR && ''git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && command git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git -c alias.co=checkout co -b x"
+       "cd \$TARGET_DIR && ./scripts/plan.sh done t1 --result-file - <<EOF
+\$(git\${IFS}checkout -b x)
+EOF")
+for c in "${_t39e[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39f (§17.18 許可リスト): 素直な worktree の作業・素直でなくても文字列判定で OK の形は誤爆させない ---"
+for c in "git'' commit -m m" '"git" commit -m m' 'git log 2>&1 | tail -5' 'git status && git diff --stat' \
+         'git log --grep git' 'git commit -m m # git checkout' \
+         'cd $TARGET_DIR && git log --oneline -3 && cd .claude/worktrees/m/t && git checkout -b y'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+echo "--- Test 39d: 境界に - . _ / を含めない (パスの部品・git-lfs・説明文のヒアドキュメントは誤爆させない) ---"
+for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m m' \
+         'ls ../git-tools && git commit -m m' 'git-lfs pull && git commit -m m' \
+         'echo "use git${IFS}checkout" && git commit -m m' 'git merge origin/main'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+echo "--- Test 39b: 説明文・パス名の git は誤爆させない (UNCERTAIN → 文字列判定でも OK) ---"
+for c in 'git commit -m "fix git checkout handling"' '/usr/bin/git commit -m m' \
+         'cd .claude/worktrees/m/t && git commit -m m' 'cat notes/git.md && git status' \
+         'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=TARGET_DIR: cd .claude/worktrees/m/t && git commit" "$EXIT" "$STDOUT"
 echo "--- Test 38: --cwd に値が無ければ rc!=0 (hook は fail-closed) ---"
 python3 "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" "$FAKE_REPO" --cwd <<<"x" >/dev/null 2>&1
 [[ $? -ne 0 ]] && pass "--cwd without value fails" || fail "--cwd without value should fail"

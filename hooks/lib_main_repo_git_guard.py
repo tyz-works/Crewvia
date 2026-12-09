@@ -103,7 +103,11 @@ git 側は `-C` までの任意文字列で緩めるのではなく、cd/pushd �
 t001 (§17.17): `--cwd <abs>` (stdin 形のみ) を渡すと、コマンドを語に割って cd / pushd / git -C /
 --git-dir / --work-tree を追い、破壊的 git の実効ディレクトリが anchor の配下で .claude/worktrees/ の外なら
 DENY。全部解決でき anchor の外なら OK (文字列判定の誤爆を上書き)。解決できないとき (知らない変数・
-コマンド置換・.cwd 無し・git が先頭の語でない。`/usr/bin/git` のような basename が git の語は git として数える) は従来の文字列判定の答え。
+コマンド置換・.cwd 無し) は従来の文字列判定の答え。
+§17.18: 評価器の OK が文字列判定を上書きするのは、コマンド全体が許可リストの「素直な形」(`_is_plain`) のときだけ。
+segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は安全な文字だけの裸の語か 1 つの引用だけ、区切りは
+&& || ; | 改行、ヒアドキュメントは plan.sh の --result-file - だけ。それ以外 (包み・展開・引用のつなぎ・ファイルに
+書いて実行 …) は git の数を数えずに UNCERTAIN (= #468 前と同じ文字列判定の答え)。DENY は今までどおり確定。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -243,6 +247,11 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
 # 3 値: DENY / OK (全部解決でき anchor の外) / UNCERTAIN (解決できない・解釈しきれない)。
 # UNCERTAIN は従来の文字列判定に任せる (= 今までと同じ答え。cwd が無い・cd の行き先が変数・
 # コマンド置換のときは今までと変わらない)。
+#
+# §17.18 (20261209-git-guard-cwd-ifs): OK で文字列判定の DENY を上書きしてよいのは、コマンド全体が下の
+# `_is_plain` の許可リストの形のときだけ (git の出現を数えて決めない。数える方式は git''${IFS} / "git" で
+# 数の相殺 / 書いて ./x.sh で実行、のように書き方の数だけ穴が出た)。DENY の判定 (実効ディレクトリの追跡) は
+# 素直かどうかに関わらず確定 (#468 と同じ)。だから答えは常に「#468 の答え」か「文字列判定の答え」のどちらか。
 # ---------------------------------------------------------------------------
 _DESTRUCTIVE_SUBCOMMANDS = frozenset(
     {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash"})
@@ -408,7 +417,11 @@ def _tokenize(command, known):
             end_seg(); parsed.tokens.append(('push',)); i += 1
         elif ch == ')':
             end_seg(); parsed.tokens.append(('pop',)); i += 1
-        elif ch == '<' and command[i:i + 2] == '<<' and command[i:i + 3] != '<<<':
+        elif command.startswith('<<<', i):
+            # here-string。`<<<` を 1 つの語として進める (2 文字目から `<<` を heredoc と読み、続く語を
+            # 区切り語として飲み込まない)
+            end_word(); i += 3
+        elif ch == '<' and command[i:i + 2] == '<<':
             j = i + 2
             strip_tabs = command[j:j + 1] == '-'
             if strip_tabs:
@@ -505,6 +518,194 @@ def _is_git_word(word):
     return word == 'git' or ('/' in word and os.path.basename(word) == 'git')
 
 
+# §17.18: 評価器の OK を確定させてよい「素直な形」の許可リスト。git の数は数えない。ここに無い形は全部素直でない。
+#   - 区切り: `&&` `||` `;` `|` 改行 だけ (`&` 単独・`(` `)` サブシェルは素直でない)。
+#   - 語: (a) 裸の語 = 安全な文字 (_PLAIN_CHARS) だけ。先頭にだけ既知の変数 ($TARGET_DIR 等・値が空でない) を置ける。
+#         (b) 1 つの引用だけで出来た語 ('…' / "…"。"…" の中に $ ` \\ が無い)。
+#     語の中の $ ` \\ { } * ? [ ] ( ) < > ! # や、語にくっついた引用 (git'' / "git" / ''git / -m"x") は素直でない。
+#   - segment の先頭: cd (-P/-L と裸の行き先 1 つ) / git (`git` か `/…/git` の絶対パス。前置きは -C <裸の語> と
+#     _PLAIN_GIT_FLAGS だけ。サブコマンドは裸の英小文字) / 副作用の無い読み取りコマンド (_PLAIN_READONLY) /
+#     plan.sh (`…scripts/plan.sh`)。それ以外 (env / xargs / eval / sh -c / nice / timeout / find / command / exec /
+#     time / ./x.sh / 代入の前置き …) は素直でない。
+#   - ヒアドキュメント: plan.sh の `--result-file -` に渡すときだけ (説明文の受け手。#468 Test 34)。区切り語が
+#     引用されていない (本文が展開される) なら本文に $ ` \\ が無いこと。here-string (<<<) は素直でない。
+#   - リダイレクト: `N>&M` と `>/dev/null` (`2>` `>>` `&>`) だけ。ファイルへの書き出し・< は素直でない。
+_PLAIN_CHARS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=@%+,~^-')
+_PLAIN_READONLY = frozenset(
+    {"cat", "ls", "pwd", "echo", "printf", "head", "tail", "wc", "grep", "rg", "diff", "stat", "file",
+     "realpath", "basename", "dirname", "true", "sort", "uniq"})
+_PLAIN_GIT_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks"})
+_PLAIN_REDIRECT_RE = re.compile(r'(?:[0-9]?>>?&[0-9]|(?:[0-9]|&)?>>?/dev/null)')
+_PLAIN_GIT_HEAD_RE = re.compile(r'(?:/[A-Za-z0-9_.\-]+)*/git')
+_PLAIN_SUBCOMMAND_RE = re.compile(r'[a-z][a-z\-]*')
+_PLAIN_DELIM_RE = re.compile(r'[A-Za-z0-9_]+')
+
+
+def _plain_bare_word(text, known):
+    """裸の語が素直か。先頭にだけ既知の変数 ($NAME / ${NAME}・値が空でない) を置ける。"""
+    m = _VAR_RE.match(text)
+    if m:
+        name = m.group(1) or m.group(2)
+        if not known.get(name):
+            return False
+        text = text[m.end():]
+        if not text:
+            return True
+    return bool(text) and all(c in _PLAIN_CHARS for c in text)
+
+
+def _plain_segments(command, known):
+    """素直な形なら [(words, has_heredoc)] を返す (word = (text, quoted))。素直でなければ None。"""
+    segs = []
+    words = []
+    heredoc_here = False
+    pending = []      # (delim, quoted_delim, strip_tabs)
+    i, n = 0, len(command)
+
+    def end_seg():
+        nonlocal words, heredoc_here
+        if words:
+            segs.append((words, heredoc_here))
+        elif heredoc_here:
+            return False
+        words, heredoc_here = [], False
+        return True
+
+    while i < n:
+        ch = command[i]
+        if ch in ' \t':
+            i += 1
+        elif ch == '\n':
+            if not end_seg():
+                return None
+            i += 1
+            while pending:
+                delim, quoted_delim, strip_tabs = pending.pop(0)
+                found = False
+                while i < n:
+                    j = command.find('\n', i)
+                    line = command[i:] if j < 0 else command[i:j]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip('\t') if strip_tabs else line) == delim:
+                        found = True
+                        break
+                    if not quoted_delim and any(c in line for c in '$`\\'):
+                        return None
+                if not found:
+                    return None
+        elif command.startswith('&&', i) or command.startswith('||', i):
+            if not words or not end_seg():
+                return None
+            i += 2
+        elif ch in ';|':
+            if not words or not end_seg():
+                return None
+            i += 1
+        elif command.startswith('<<<', i):
+            return None
+        elif command.startswith('<<', i):
+            j = i + 2
+            strip_tabs = command[j:j + 1] == '-'
+            if strip_tabs:
+                j += 1
+            while j < n and command[j] in ' \t':
+                j += 1
+            quoted_delim = command[j:j + 1] in ("'", '"')
+            if quoted_delim:
+                k = command.find(command[j], j + 1)
+                if k < 0:
+                    return None
+                delim, end = command[j + 1:k], k + 1
+            else:
+                m = _PLAIN_DELIM_RE.match(command, j)
+                if not m:
+                    return None
+                delim, end = m.group(0), m.end()
+            if not _PLAIN_DELIM_RE.fullmatch(delim) or heredoc_here:
+                return None
+            if end < n and command[end] not in ' \t\n;|&':
+                return None
+            pending.append((delim, quoted_delim, strip_tabs))
+            heredoc_here = True
+            i = end
+        elif ch == '&':
+            m = _PLAIN_REDIRECT_RE.match(command, i)  # `&>/dev/null` / `&>>/dev/null`
+            if not m or (m.end() < n and command[m.end()] not in ' \t\n;|&'):
+                return None
+            i = m.end()
+        elif ch in ("'", '"'):
+            k = command.find(ch, i + 1)
+            if k < 0:
+                return None
+            body = command[i + 1:k]
+            if ch == '"' and any(c in body for c in '$`\\'):
+                return None
+            if k + 1 < n and command[k + 1] not in ' \t\n;|&':
+                return None  # 引用の後ろに語がくっつく ("git"x / 'a'b)
+            words.append((body, True))
+            i = k + 1
+        else:
+            k = i
+            while k < n and command[k] not in ' \t\n;|&<\'"':
+                k += 1
+            if k < n and command[k] in '\'"':
+                return None  # 語にくっついた引用 (git'' / -m"x")
+            text = command[i:k]
+            if k < n and command[k] == '&' and _PLAIN_REDIRECT_RE.fullmatch(command[i:k + 2]):
+                text, k = command[i:k + 2], k + 2  # `2>&1`
+            if _PLAIN_REDIRECT_RE.fullmatch(text):
+                i = k
+                continue
+            if not _plain_bare_word(text, known):
+                return None
+            words.append((text, False))
+            i = k
+    if pending or not end_seg():
+        return None
+    return segs
+
+
+def _plain_segment(words, has_heredoc, known):
+    head, quoted = words[0]
+    if quoted:
+        return False
+    args = words[1:]
+    if has_heredoc:
+        # 説明文の受け手だけ: plan.sh の --result-file - (#468 Test 34)
+        if not (head.endswith('scripts/plan.sh')
+                and any(a == ('--result-file', False) and b == ('-', False) for a, b in zip(args, args[1:]))):
+            return False
+    if head == 'cd':
+        pos = [a for a in args if a not in (('-P', False), ('-L', False))]
+        return len(pos) == 1 and not pos[0][1] and pos[0][0] != '-'
+    if head == 'git' or _PLAIN_GIT_HEAD_RE.fullmatch(head):
+        k = 0
+        while k < len(args):
+            t, q = args[k]
+            if q:
+                return False
+            if t == '-C' and k + 1 < len(args) and not args[k + 1][1]:
+                k += 2
+            elif t in _PLAIN_GIT_FLAGS:
+                k += 1
+            else:
+                break
+        return k < len(args) and not args[k][1] and bool(_PLAIN_SUBCOMMAND_RE.fullmatch(args[k][0]))
+    if head in _PLAIN_READONLY:
+        return True
+    if head.endswith('scripts/plan.sh') and (head == 'scripts/plan.sh' or head.endswith('/scripts/plan.sh')):
+        return True
+    return False
+
+
+def _is_plain(command, known):
+    """コマンド全体が §17.18 の許可リストの形か (評価器の OK を確定させてよいか)。"""
+    segs = _plain_segments(command, known)
+    if not segs:
+        return False
+    return all(_plain_segment(w, h, known) for w, h in segs)
+
+
 def _is_destructive(sub, rest):
     if sub in _DESTRUCTIVE_SUBCOMMANDS:
         return True
@@ -531,8 +732,6 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         return UNCERTAIN_
     cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
     stack = []
-    handled_git = 0
-    all_git = 0
     uncertain = False
     for tok in parsed.tokens:
         if tok[0] == 'push':
@@ -541,8 +740,6 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             cur = stack.pop() if stack else None
             continue
         words = tok[1]
-        # `/usr/bin/git` のようにパスで書いた git も git として数える (先頭の語の basename)。
-        all_git += sum(1 for w, _ in words if _is_git_word(w))
         k = 0
         while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
             k += 1
@@ -560,7 +757,6 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         elif head == 'popd':
             cur = None
         elif _is_git_word(head):
-            handled_git += 1
             sub, rest, eff = _git_effective_dir(args, cur)
             if not _is_destructive(sub, rest):
                 continue
@@ -568,7 +764,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 uncertain = True
             elif _in_main_checkout(eff, anchors):
                 return DENY_
-    if uncertain or handled_git != all_git:
+    if uncertain:
+        return UNCERTAIN_
+    # §17.18: OK で文字列判定の DENY を上書きしてよいのは、コマンド全体が許可リストの「素直な形」のときだけ。
+    # 素直でなければ (包み・展開・引用のつなぎ・ヒアドキュメント等) UNCERTAIN = 文字列判定 (#468 前の答え)。
+    if not _is_plain(command, known):
         return UNCERTAIN_
     return OK_
 

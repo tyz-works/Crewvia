@@ -1171,10 +1171,40 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 - PR-1 の revert: 旧版が S2 / S3 を target に書き直す。registry 側の `claude-settings.json` は残ってよい。
 - **Worker の入れ替え**: 起動済みの Worker は旧版の worker.md を持つ。PR-2 の merge 後に target の task を pull した旧 Worker は `worktree_path` が非 null で返るのに旧手順で TARGET_DIR を使う。cutover は「target の task が走っていない時」に行い、merge 後に target 用の Worker を**起動し直す**。
 
-### 17.13 未決・Director への質問 (選択肢と推奨)
+### 17.13 決定済み (ユーザー決定 12-09)・残る未決
 
-1. 置き場所 (§17.2): **target repo の `.claude/worktrees/` (推奨)** / target の親 / crewvia 側。
-2. base の remote-tracking が無いとき (§17.2): **T1 で止める (推奨)** / 本体と同じく local に倒して警告。
-3. PR の分け方 (§17.11): **3 本 (推奨・PR-1 を先に)** / 1 本。
-4. pw-elni に残った `.claude/` の削除 (§17.9-3) と、pw-elni の `daily.sh` の修正は、別 task (pw-elni 側)。**他 repo への書き込みなので了承が要る**。
-5. 実測が要る 2 件 (§17.9: `systemPrompt` の `--settings` 経路・worktree の trust ダイアログ) は PR-1 の最初の作業。結果次第で S3 の方法・置き場所が変わる。
+決定 (PR-1 の task で確定。旧「未決」の 1〜3):
+
+1. 置き場所 (§17.2): **target repo の `.claude/worktrees/`** に決定。
+2. base の remote-tracking が無いとき (§17.2): **T1 で止める**に決定 (local へ倒さない)。
+3. PR の分け方 (§17.11): **3 本 (PR-1 を先に)** に決定。
+
+残る (どちらも別 task):
+
+4. pw-elni に残った `.claude/` の削除 (§17.9-3) と、pw-elni の `daily.sh` の修正は pw-elni 側の別 task。他 repo への書き込みなので了承が要る。
+5. 実測が要る 2 件 → §17.14 に結果。
+
+### 17.14 PR-1 の実績 (20261209 t001): 起動が target に何も書かない
+
+**実測 (claude 2.1.340。使い捨ての dir・合言葉 `ZEBRA42` を system prompt に入れて「合言葉は?」と聞く `claude -p`)**
+
+| 経路 | 結果 |
+|---|---|
+| `--settings <file>` の `{"systemPrompt": "..."}` | **届かない** (`UNKNOWN`) |
+| cwd の `.claude/settings.local.json` の `systemPrompt` | **届かない** (「見つからない」)。`systemPrompt` は claude の settings のキーではない。旧 start.sh は mux モードの target の Worker にこれで prompt を渡しているつもりだった |
+| `--append-system-prompt-file <path>` | **届く** (`ZEBRA42`)。36KB の prompt でも届く |
+
+→ S3 は `--append-system-prompt-file` に決定 (§17.9 の「効かなければ切り替え」の側)。**mux モードの target の Worker は、旧 start.sh では system prompt が実際には届いていなかった可能性が高い** (本物の Worker の画面での確認は未実施。この PR 以降は届く)。
+
+**worktree の trust ダイアログ**: 新しい実測は**していない** (対話の画面が要る)。`lib_trust.py` が記録している既存の実測 (信頼済みの祖先の配下ではダイアログが出ない) からは、target の主 checkout が信頼済みなら、その中の `.claude/worktrees/…` も出ないと推定できる。**推定であって実測ではない**。PR-2 の QA で、worktree を cwd にした `claude` の起動で確かめる (必須項目)。
+
+**変更**
+
+- `scripts/start.sh` (target の Worker だけ。crewvia 本体の Worker は変えない):
+  - S1/S2: `mkdir "$WORK_DIR/.claude"` をやめ、hook の settings を `registry/workers/<名前>/claude-settings.json` に書く (`--settings`)。旧版が target に残した `crewvia-worker-<名前>.json` は在れば消す (互換)。
+  - S3: prompt を `registry/workers/<名前>/system-prompt.md` に書き `--append-system-prompt-file` で渡す。書けなければ起動しない (exit 1。prompt 無しで黙って起動しない)。
+  - インラインモードは今まで通り引数渡し (target には書かない) で、settings の置き場所だけ上と同じ。
+- `scripts/cleanup-target-dir.sh`: **既定を `--list` (列挙だけ) に変更** (以前は引数だけで即削除)。`--apply` で削除。対象は (a) `crewvia-worker-*.json` (b) `systemPrompt` だけを持ち「# Worker Identity」で始まる `settings.local.json` (他のキーがあれば触らない・git で tracked なら触らない)。`--apply` は生きた Worker (registry の `target_dir.json` + `lib_worker_target alive`、cwd が repo 配下の claude プロセス) が居る・観測できないときは断る。削除後に `.claude/` が空なら rmdir。呼び出し元は人 (Director がユーザーの了承を得て実行) と `agents/director.md` の記述だけ。`plan.sh done` の旧ファイル削除は互換として残す。
+- テスト: `tests/start-sh-target-dir-writes-nothing.bats` (使い捨ての git repo を target に start.sh worker を起動し、`git status --porcelain --ignored` が空・`.claude/` 無し・registry 側に 2 ファイル・起動コマンドが registry のパスを渡す・旧ファイルの撤去)・`tests/target-dir-settings-revert.bats` (cleanup の `--list` / `--apply`)。**赤の確認**: 修正前の start.sh では 3 件とも落ちた。
+- 戻し方: PR revert → `scripts/sync-main-checkout.sh`。旧版が target に書き直すだけ。registry 側のファイルは残ってよい。
+

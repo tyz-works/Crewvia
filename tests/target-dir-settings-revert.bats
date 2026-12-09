@@ -14,6 +14,9 @@ PLAN_SH="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/scripts/plan.sh"
 START_SH="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/scripts/start.sh"
 CLEANUP_SH="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/scripts/cleanup-target-dir.sh"
 REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
+# --apply の「生きた Worker が居ない」判定は mux を見る。CI に mux は無いので、テスト専用の継ぎ目で空を宣言する。
+export CREWVIA_MUX_TEST_ISOLATION=1
+export CREWVIA_CLEANUP_TEST_ALIVE=""
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -283,44 +286,76 @@ print('ok')
 # cleanup-target-dir.sh のテスト
 # ---------------------------------------------------------------------------
 
-@test "cleanup-target-dir.sh: 孤立ファイルを削除できる" {
+@test "cleanup-target-dir.sh: 既定は --list で何も削除しない" {
   TARGET_DIR_FIXTURE="$(mktemp -d)"
-
-  # 孤立ファイルを手動作成
   mkdir -p "$TARGET_DIR_FIXTURE/.claude"
   echo '{"hooks":{}}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-OldWorker.json"
 
-  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" "OldWorker"
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"FOUND"*"crewvia-worker-OldWorker.json"* ]]
+  [[ "$output" == *"何も削除していません"* ]]
+  [[ -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-OldWorker.json" ]]
+
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" OldWorker --list
+  [ "$status" -eq 0 ]
+  [[ -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-OldWorker.json" ]]
+}
+
+@test "cleanup-target-dir.sh --apply: 名前指定の孤立ファイルを削除できる" {
+  TARGET_DIR_FIXTURE="$(mktemp -d)"
+  mkdir -p "$TARGET_DIR_FIXTURE/.claude"
+  echo '{"hooks":{}}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-OldWorker.json"
+  echo '{}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Other.json"
+
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" OldWorker --apply
   [ "$status" -eq 0 ]
   [[ "$output" == *"削除"* ]]
   [[ ! -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-OldWorker.json" ]]
+  [[ -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Other.json" ]]
 }
 
-@test "cleanup-target-dir.sh: 全 crewvia-worker-*.json を一括削除できる" {
+@test "cleanup-target-dir.sh --apply: 全 crewvia-worker-*.json を削除し、空になった .claude/ を rmdir する" {
   TARGET_DIR_FIXTURE="$(mktemp -d)"
   mkdir -p "$TARGET_DIR_FIXTURE/.claude"
   echo '{}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Alice.json"
   echo '{}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Bob.json"
 
-  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE"
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" --apply
   [ "$status" -eq 0 ]
-  [[ ! -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Alice.json" ]]
-  [[ ! -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Bob.json" ]]
+  [[ ! -e "$TARGET_DIR_FIXTURE/.claude" ]]
 }
 
-@test "cleanup-target-dir.sh: settings.local.json には触れない" {
+@test "cleanup-target-dir.sh --apply: crewvia の systemPrompt だけの settings.local.json は削除、他のキーがあれば触らない" {
   TARGET_DIR_FIXTURE="$(mktemp -d)"
+  git -C "$TARGET_DIR_FIXTURE" init -q
   mkdir -p "$TARGET_DIR_FIXTURE/.claude"
-  echo '{"permissions":{"allow":["Read"]}}' >"$TARGET_DIR_FIXTURE/.claude/settings.local.json"
-  echo '{}' >"$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Alice.json"
-
-  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE"
+  python3 -c "import json,sys; json.dump({'systemPrompt':'# Worker Identity\n\nあなたの名前は Ren です。'}, open(sys.argv[1],'w'))" "$TARGET_DIR_FIXTURE/.claude/settings.local.json"
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" --apply
   [ "$status" -eq 0 ]
+  [[ ! -e "$TARGET_DIR_FIXTURE/.claude" ]]
 
-  # settings.local.json は削除されないこと
+  mkdir -p "$TARGET_DIR_FIXTURE/.claude"
+  echo '{"permissions":{"allow":["Read"]},"systemPrompt":"# Worker Identity"}' >"$TARGET_DIR_FIXTURE/.claude/settings.local.json"
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" --apply
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SKIP"* ]]
   [[ -f "$TARGET_DIR_FIXTURE/.claude/settings.local.json" ]]
-  # crewvia-worker.json は削除されること
-  [[ ! -f "$TARGET_DIR_FIXTURE/.claude/crewvia-worker-Alice.json" ]]
+
+  echo '{"systemPrompt":"someone else prompt"}' >"$TARGET_DIR_FIXTURE/.claude/settings.local.json"
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" --apply
+  [[ -f "$TARGET_DIR_FIXTURE/.claude/settings.local.json" ]]
+}
+
+@test "cleanup-target-dir.sh --apply: git で tracked な settings.local.json は触らない" {
+  TARGET_DIR_FIXTURE="$(mktemp -d)"
+  git -C "$TARGET_DIR_FIXTURE" init -q
+  mkdir -p "$TARGET_DIR_FIXTURE/.claude"
+  echo '{"systemPrompt":"# Worker Identity"}' >"$TARGET_DIR_FIXTURE/.claude/settings.local.json"
+  git -C "$TARGET_DIR_FIXTURE" add -f .claude/settings.local.json
+  run bash "$CLEANUP_SH" "$TARGET_DIR_FIXTURE" --apply
+  [[ "$output" == *"tracked"* ]]
+  [[ -f "$TARGET_DIR_FIXTURE/.claude/settings.local.json" ]]
 }
 
 @test "cleanup-target-dir.sh: TARGET_DIR が存在しない場合はエラー終了" {

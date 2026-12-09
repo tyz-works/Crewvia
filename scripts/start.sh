@@ -574,14 +574,18 @@ fi
 #   → 対象プロジェクトの既存 hooks を完全保持し、crewvia hooks がマージされて両方発火する。
 #   → Worker 停止時（plan.sh done）でファイルを削除。SIGKILL 後は次回起動時に孤立ファイルを削除。
 if [[ "${ROLE}" == "worker" ]] && [[ "$WORK_DIR" != "$REPO_ROOT" ]]; then
-  _WORKER_SETTINGS_DIR="$WORK_DIR/.claude"
+  # 置き場所は crewvia 側の registry/workers/<名前>/ (gitignored)。**target repo には何も書かない**
+  # (knowledge/git-policy.md §17.9: 起動のたびに target の .claude/ が untracked で残り、target 側の
+  # cron が git status の dirty で止まった = 事故 B)。
+  _WORKER_SETTINGS_DIR="${REPO_ROOT}/registry/workers/${AGENT_NAME}"
   mkdir -p "$_WORKER_SETTINGS_DIR"
-  _WORKER_SETTINGS="${_WORKER_SETTINGS_DIR}/crewvia-worker-${AGENT_NAME}.json"
+  _WORKER_SETTINGS="${_WORKER_SETTINGS_DIR}/claude-settings.json"
 
-  # 前回の孤立ファイルを削除（SIGKILL 等で前回クリーンアップが実行されなかった場合の対処）
-  if [[ -f "$_WORKER_SETTINGS" ]]; then
-    rm "$_WORKER_SETTINGS"
-    echo "[crewvia] 孤立した crewvia worker settings を削除しました: $_WORKER_SETTINGS"
+  # 旧版が target に残したファイルを消す (互換。在るときだけ・crewvia が書いた名前のものだけ)。
+  _LEGACY_WORKER_SETTINGS="$WORK_DIR/.claude/crewvia-worker-${AGENT_NAME}.json"
+  if [[ -f "$_LEGACY_WORKER_SETTINGS" ]]; then
+    rm "$_LEGACY_WORKER_SETTINGS"
+    echo "[crewvia] 旧版が残した crewvia worker settings を削除しました: $_LEGACY_WORKER_SETTINGS"
   fi
 
   # crewvia 専用ファイルに絶対パス hooks を書き込む（settings.local.json は触らない）
@@ -777,7 +781,7 @@ if [[ "${ROLE}" == "worker" ]] && [[ "$WORK_DIR" != "$REPO_ROOT" ]]; then
   # crewvia-worker-*.json は上の injection ブロックで作成済み。
   SETTINGS_FLAG=(
     --settings "${REPO_ROOT}/.claude/settings.json"
-    --settings "${WORK_DIR}/.claude/crewvia-worker-${AGENT_NAME}.json"
+    --settings "${REPO_ROOT}/registry/workers/${AGENT_NAME}/claude-settings.json"
   )
 fi
 
@@ -950,7 +954,7 @@ if [[ "${_EFFECTIVE_MUX_ENABLED:-0}" == "1" ]]; then
   # --settings flag (TARGET_DIRモードのworkerのみ。crewvia settings.json + crewvia-worker ファイルの2つを渡す)
   SETTINGS_CLI_ARG=""
   if [[ ${#SETTINGS_FLAG[@]} -gt 0 ]]; then
-    SETTINGS_CLI_ARG=" --settings $(_shq "${REPO_ROOT}/.claude/settings.json") --settings $(_shq "${WORK_DIR}/.claude/crewvia-worker-${AGENT_NAME}.json")"
+    SETTINGS_CLI_ARG=" --settings $(_shq "${REPO_ROOT}/.claude/settings.json") --settings $(_shq "${REPO_ROOT}/registry/workers/${AGENT_NAME}/claude-settings.json")"
   fi
 
   # --permission-mode flag (空なら省略。課題2 — 理由は _resolve_permission_mode 定義を参照)
@@ -959,7 +963,23 @@ if [[ "${_EFFECTIVE_MUX_ENABLED:-0}" == "1" ]]; then
     PERMISSION_MODE_CLI_ARG=" --permission-mode $(_shq "$SELECTED_PERMISSION_MODE")"
   fi
 
-  if [[ -n "$FULL_PROMPT" ]] && [[ "${CREWVIA_BENCH_MODE:-0}" != "1" ]]; then
+  # --append-system-prompt-file flag (target の Worker だけ。S3: knowledge/git-policy.md §17.9)
+  # target の Worker は、system prompt を target の .claude/settings.local.json に書かない
+  # (他 repo では .gitignore が保証されず、untracked で残って cron を止めた)。crewvia 側
+  # registry/workers/<名前>/system-prompt.md に書き、`--append-system-prompt-file` で渡す。
+  # 実測 (claude 2.1.340): `--settings` のファイルや settings.local.json の `systemPrompt` は届かない
+  # (秘密の語を聞いても UNKNOWN)。`--append-system-prompt-file` は 36KB でも届く。
+  # 書けなければ起動しない (黙って prompt 無しで起動しない)。
+  PROMPT_FILE_CLI_ARG=""
+  if [[ -n "$FULL_PROMPT" ]] && [[ "${CREWVIA_BENCH_MODE:-0}" != "1" ]] \
+      && [[ "${ROLE}" == "worker" ]] && [[ "$WORK_DIR" != "$REPO_ROOT" ]]; then
+    _PROMPT_FILE="${REPO_ROOT}/registry/workers/${AGENT_NAME}/system-prompt.md"
+    if ! { mkdir -p "$(dirname "$_PROMPT_FILE")" && printf '%s' "$FULL_PROMPT" > "$_PROMPT_FILE"; }; then
+      echo "[crewvia] ERROR: $AGENT_NAME の system prompt を書けませんでした ($_PROMPT_FILE) — prompt 無しでは起動しません" >&2
+      exit 1
+    fi
+    PROMPT_FILE_CLI_ARG=" --append-system-prompt-file $(_shq "$_PROMPT_FILE")"
+  elif [[ -n "$FULL_PROMPT" ]] && [[ "${CREWVIA_BENCH_MODE:-0}" != "1" ]]; then
     # Write the system prompt to .claude/settings.local.json in the target dir so
     # claude picks it up without shell-expansion issues (the prompt contains $ /
     # backticks that would be incorrectly expanded when embedded in a send-keys
@@ -998,7 +1018,7 @@ PYEOF
   # 起動する**（直接確認済み）。ここだけ `&&` にし、`cd` の失敗を後続に伝播させる。
   # それより前の export / unset は代入・変数削除であり、失敗しても後続の意味が変わらない
   # (族A の棚卸し: LAUNCH_CMD 内で「前のコマンドの失敗を握り潰すと危険」なのはこの 1 箇所だけ)。
-  LAUNCH_CMD="$ENV_EXPORTS; export PATH=$(_shq "${REPO_ROOT}/scripts/bin:")\"\$PATH\"; unset CLAUDE_CODE_CHILD_SESSION; ${_TRUST_UNSET_STALE_CONFIG_DIR}cd $(_shq "$WORK_DIR") && exec claude${MODEL_CLI_ARG}${SETTINGS_CLI_ARG}${PERMISSION_MODE_CLI_ARG}"
+  LAUNCH_CMD="$ENV_EXPORTS; export PATH=$(_shq "${REPO_ROOT}/scripts/bin:")\"\$PATH\"; unset CLAUDE_CODE_CHILD_SESSION; ${_TRUST_UNSET_STALE_CONFIG_DIR}cd $(_shq "$WORK_DIR") && exec claude${MODEL_CLI_ARG}${SETTINGS_CLI_ARG}${PROMPT_FILE_CLI_ARG}${PERMISSION_MODE_CLI_ARG}"
 
   # Drop spawn records whose pane is gone (a retired Worker's pane closes without
   # `kill()`, so its record outlives it).  Housekeeping only: the answer never

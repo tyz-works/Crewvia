@@ -627,11 +627,13 @@ Worker に crewvia 以外のプロジェクト (例: `~/workspace/taskvia`) を�
      必要は無い — 拒否されたら `logs/start-sh/refusals.log` に `REFUSED kind=trust ...` が残るので、
      そのディレクトリで一度手動 `claude` を起動して信頼ダイアログに応えるか、既に信頼済みの祖先の下に
      `TARGET_DIR` を置き直すこと。`~/.claude.json` 自体は start.sh が書き換えない
-   - **hooks 注入（Option D 方式）**: start.sh は対象プロジェクトの `settings.local.json` を変更せず、
-     `TARGET_DIR/.claude/crewvia-worker-{AGENT_NAME}.json` を専用ファイルとして作成し
-     `--settings` で追加ロードする。Worker 停止時（`plan.sh done`）に自動削除される。
-     SIGKILL 等で削除が実行されなかった場合は次回起動時に孤立ファイルを自動削除。
-     手動リカバリ: `bash scripts/cleanup-target-dir.sh <TARGET_DIR> [AGENT_NAME]`
+   - **hooks と system prompt は target repo に書かない**（`knowledge/git-policy.md` §17.9）: start.sh は hook の settings を
+     `registry/workers/<名前>/claude-settings.json`（`--settings`）に、system prompt を `registry/workers/<名前>/system-prompt.md`
+     （`--append-system-prompt-file`。`--settings` の `systemPrompt` は claude に届かない = 実測）に書く。どちらも crewvia 側（gitignored）で、
+     起動後も target の `git status --porcelain` は変わらない。
+     旧版が target に残したもの（`.claude/crewvia-worker-*.json` と、`systemPrompt` だけの `.claude/settings.local.json`）は
+     `bash scripts/cleanup-target-dir.sh <TARGET_DIR> [AGENT_NAME]`（**既定は `--list` = 列挙だけ**）で確かめ、**ユーザーの了承を得てから**
+     `--apply` を付けて消す（他 repo への書き込み。生きた Worker が居る repo・tracked のファイル・他のキーを持つ settings.local.json は触らない）
 
 4. **Worker の TARGET_DIR は記録されている — 覚えておく必要は無い**
    同じ Worker 名 (例: Hana) でも、起動時の `TARGET_DIR` が異なれば触るプロジェクトが変わる。`start.sh` は起動が成功したとき

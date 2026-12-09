@@ -83,11 +83,26 @@ echo "== test_main_repo_git_guard.sh (t001: Bash 経由の主リポジトリ git
 TMPDIR_TEST="/tmp/crewvia-test-mrg-guard-$$"
 FAKE_REPO="$TMPDIR_TEST/mainrepo"
 FAKE_WORKTREE="$FAKE_REPO/.claude/worktrees/test-mission/t001-slug"
+# t001 (20261209-git-guard-worktree-root / §17.20): 評価器は「上にたどって最初の .git が gitdir: のファイル」で
+# worktree を見分けるので、fixture は本物の git repo と linked worktree (git worktree add) にする。
+# gc.auto=0 / maintenance.auto=false は auto maintenance の lock でテストが揺れないように。
+_mk_git_repo() { # <dir>
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" config gc.auto 0
+  git -C "$1" config maintenance.auto false
+  git -C "$1" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+}
+_mk_worktree() { # <repo> <relpath under the repo>
+  mkdir -p "$(dirname "$1/$2")"
+  git -C "$1" worktree add -q --detach "$1/$2" >/dev/null 2>&1
+}
+# anchor が main checkout であることの自己確認 (.git がディレクトリ) を満たす
+_mk_git_repo "$FAKE_REPO"
+_mk_worktree "$FAKE_REPO" ".claude/worktrees/test-mission/t001-slug"
 mkdir -p "$FAKE_REPO/scripts" "$FAKE_REPO/queue/missions/test-mission/tasks" \
   "$FAKE_REPO/queue/assignments" "$FAKE_REPO/registry" "$FAKE_WORKTREE/scripts" \
   "$FAKE_REPO/hooks"
-# anchor が main checkout であることの自己確認 (.git がディレクトリ) を満たす
-mkdir -p "$FAKE_REPO/.git"
 echo "#!/usr/bin/env bash" > "$FAKE_REPO/scripts/plan.sh"
 cat > "$FAKE_REPO/registry/workers.yaml" << 'EOF'
 workers:
@@ -419,7 +434,12 @@ _assert_not_blocked "regression-19b: git diff -C <main repo> (copy-detect) + unr
 # ---------------------------------------------------------------------------
 FAKE_TARGET="$TMPDIR_TEST/target-repo"
 FAKE_TARGET_WT="$FAKE_TARGET/.claude/worktrees/test-mission/t001-slug"
-mkdir -p "$FAKE_TARGET/.git" "$FAKE_TARGET_WT" "$TMPDIR_TEST/target-repo-other"
+_mk_git_repo "$FAKE_TARGET"
+# W (= test-mission/t001-slug) と、テストが cd する m/t・m/t001-git-foo を本物の linked worktree にする。
+for _wt in test-mission/t001-slug m/t m/t001-git-foo; do
+  _mk_worktree "$FAKE_TARGET" ".claude/worktrees/$_wt"
+done
+mkdir -p "$FAKE_TARGET_WT/scripts" "$TMPDIR_TEST/target-repo-other"
 _target_env=(TARGET_DIR="$FAKE_TARGET" "${_worker_env[@]}")
 
 echo ""
@@ -690,6 +710,74 @@ X"; do
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
 done
+echo "--- Test 39j (§17.20 F-1): worktree の root でない場所 (中間・残り・..) は主 checkout → deny ---"
+# git は .git の無い場所から親をたどって主 checkout を見つける。.claude/worktrees の下でも、上にたどって
+# 最初の .git が gitdir: のファイルでなければ worktree ではない。
+_T39J_GONE="$FAKE_TARGET/.claude/worktrees/m/gone"   # worktree を消した後の残り (.git 無し)
+mkdir -p "$_T39J_GONE"
+_t39j=("cd \$TARGET_DIR && cd .claude/worktrees/m/t/.. && git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/m/gone && git checkout -b x"
+       "cd \$TARGET_DIR && git -C .claude/worktrees checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/m/t && cd -P .. && git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/m/t/../.. && git commit -m x"
+       "cd \$TARGET_DIR && cd .claude/worktrees && git reset --hard"
+       "cd \$TARGET_DIR && cd .claude/worktrees/m/t && cd .. && git switch -c x"
+       "git -C \$TARGET_DIR/.claude/worktrees/m commit -m x"
+       "cd \$TARGET_DIR/.claude/worktrees/m/gone && git stash")
+for c in "${_t39j[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# cwd そのものが worktree の root でない場所 (中間・残り) の素の git / worktree からの cd ..
+for d in "$FAKE_TARGET/.claude/worktrees" "$FAKE_TARGET/.claude/worktrees/m" "$_T39J_GONE"; do
+  STDOUT=$(_run_cwd 'git checkout -b x' "$d" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=${d#$FAKE_TARGET/}: git checkout -b x" "$EXIT" "$STDOUT"
+done
+for c in 'cd .. && git commit -m x' 'git -C .. commit -m x' 'cd ../../m/gone && git checkout -b x' 'cd -P .. && git reset --hard'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+# §17.20.4 (t001 差し戻し 1): フック時点で無い行き先への cd / git -C を「cd は失敗するから元の位置のまま」とみなさない。
+# 同じコマンドの前の段 (git worktree add は途中のディレクトリを作る) が実行時に行き先を作れば、後ろの git はそこ
+# (= 主 checkout の中) で動く。
+rm -rf "${FAKE_TARGET:?}/newdir"
+for c in 'git worktree add -b nb ../../../../newdir/w2 && cd ../../../../newdir && git checkout -b y' \
+         'git worktree add -b nb $TARGET_DIR/newdir/w2 && cd $TARGET_DIR/newdir && git checkout -b y' \
+         'git worktree add -b nb ../../../../newdir/w2 && cd ../../../../newdir && git reset --hard' \
+         'git worktree add ../../../../newdir/w2 && git -C ../../../../newdir checkout -b y' \
+         'git clone . ../../../../newdir/c && cd ../../../../newdir && git checkout -b y'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
+if [ -e "$FAKE_TARGET/newdir" ]; then fail "newdir が作られた (hook は何も実行しないはず)"; else pass "newdir は作られていない"; fi
+echo "--- Test 39k (§17.20 F-1): 本物の worktree (root とサブディレクトリ) の日常の形は OK のまま ---"
+for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+  for c in "git add -A && git commit -m \"\$(cat <<'EOF'
+msg
+EOF
+)\"" 'git push -u origin HEAD' 'git fetch origin && git merge origin/main' 'git checkout -b x' \
+           "git -C $_CWD_WT status" "git -C $_CWD_WT commit -m m" \
+           'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m' \
+           'cd $TARGET_DIR && cd .claude/worktrees/m/t/scripts/.. && git commit -m m' \
+           "./scripts/plan.sh done t001 --result-file - <<'X'
+cd \$TARGET_DIR && cd .claude/worktrees/m/gone && git checkout -b x
+X"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+for c in 'cd .claude/worktrees/m/t && git commit -m m' 'cd .claude/worktrees/test-mission/t001-slug/scripts && git commit -m m' \
+         'git -C .claude/worktrees/m/t commit -m m'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=TARGET_DIR: $c" "$EXIT" "$STDOUT"
+done
+# crewvia 本体の worktree (TARGET_DIR なし) も同じ
+for c in 'git commit -m m' 'cd scripts && git commit -m m'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_CV_WT" "${_worker_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=crewvia worktree: $c" "$EXIT" "$STDOUT"
+done
 echo "--- Test 39d: 境界に - . _ / を含めない (パスの部品・git-lfs・説明文のヒアドキュメントは誤爆させない) ---"
 for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m m' \
          'ls ../git-tools && git commit -m m' 'git-lfs pull && git commit -m m' \
@@ -699,11 +787,16 @@ for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m
 done
 echo "--- Test 39b: 説明文・パス名の git は誤爆させない (UNCERTAIN → 文字列判定でも OK) ---"
 for c in 'git commit -m "fix git checkout handling"' '/usr/bin/git commit -m m' \
-         'cd .claude/worktrees/m/t && git commit -m m' 'cat notes/git.md && git status' \
+         'cat notes/git.md && git status' \
          'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m'; do
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
 done
+# §17.20.4 (t001 差し戻し 1): cwd=W からの `cd .claude/worktrees/m/t` は W の中に無い行き先。フック時点で無い行き先は
+# 「worktree だと言えない」= 主 checkout の側なので deny (実地では cd が失敗して git は動かない = 実害の無い誤爆。
+# 前の段が行き先を作る形を OK にしないための代償)。
+STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=worktree: cd .claude/worktrees/m/t (W の中に無い) && git commit" "$EXIT" "$STDOUT"
 STDOUT=$(_run_cwd 'cd .claude/worktrees/m/t && git commit -m m' "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
 _assert_not_blocked "cwd=TARGET_DIR: cd .claude/worktrees/m/t && git commit" "$EXIT" "$STDOUT"
 echo "--- Test 38: --cwd に値が無ければ rc!=0 (hook は fail-closed) ---"

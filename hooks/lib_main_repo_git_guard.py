@@ -117,7 +117,8 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 主 checkout を使う)。言えなければ主 checkout (DENY の側)。cd / git -C の行き先がフック時点で無くても位置はそこに移す
 (前の段の git worktree add / clone / init が実行時に作りうる。無い場所は「worktree だと言えない」= DENY の側。§17.20.4)。
 §17.21 (P3-c): 主 checkout の git dir を別の場所に結び付ける git は、破壊的な動詞でなくてもそれ自体を主 checkout を
-壊しうる操作として DENY (_binds_main_git_dir: init / clone の --separate-git-dir (省略形も)・行き先が主 checkout / その
+壊しうる操作として DENY (_binds_main_git_dir: init / clone の --separate-git-dir (省略形も。行き先を問わず常に。
+#472 差し戻し 2)・行き先が主 checkout / その
 git dir の init・--git-dir=<主 checkout の git dir> と init / worktree / config・core.worktree / core.bare の書き込み)。
 破壊的な動詞の位置は repo と --work-tree の両方を見る。_is_linked_worktree_under は .git ファイルの指し先も見る
 (主 checkout の git dir そのものを指す .git の下は worktree ではない)。行き先を決められないとき (.cwd 無しの相対・
@@ -715,12 +716,12 @@ def _binds_main_git_dir(call, anchors):
     結び付ける (または主 checkout の git dir の性質を変えて作業ツリーとの結び付きを変える) か。
 
     DENY_ = 結び付ける / UNCERTAIN_ = 行き先が決まらない / None = 結び付けない。洗い出しは §17.21 の表:
-      - `git init` / `git clone` の `--separate-git-dir[=]<p>` (省略形 `--sep=` も) が主 checkout の git dir (の中) を指す
+      - `git init` / `git clone` に `--separate-git-dir[=]<p>` (省略形 `--sep=` も・どの位置でも) があれば、行き先・cwd・
+        前の段に関係なく常に DENY (#472 差し戻し 2・ユーザー決定)。行き先の状態で決める方式 (差し戻し 1 の
+        「行き先の真下の `.git` を見る」) は、前の段が実行時に作る `.git` がフック時点で見えないので漏れ続ける
+        (`git worktree add --detach $S/nw && git init --separate-git-dir=$S/gd $S/nw` で T/.git が移った)
       - `git init [<dir>]` の行き先 (引数が無ければ実効の位置) が主 checkout そのもの・その git dir (の中)
         (`git init --bare <anchor>/.git` は core.bare=true を書く。`cd <anchor> && git init --bare` も同じ)
-      - `--separate-git-dir` 付きの `git init` の行き先の真下に `.git` があり、それが主 checkout の git dir か
-        commondir が主 checkout の git dir である linked worktree の `.git` ファイル (#472 差し戻し 1 P1。
-        cwd=W の `git init --separate-git-dir=<x>` は T/.git を `<x>` へ移す。_existing_dotgit_binds_main)
       - `--git-dir=<主 checkout の git dir>` と組み合わせた init / worktree / config の書き込み
         (`git --git-dir=<anchor>/.git --work-tree=/x init` は core.worktree を書く)
       - `git config` の core.worktree / core.bare の書き込みで、書き先が主 checkout の config
@@ -729,32 +730,18 @@ def _binds_main_git_dir(call, anchors):
     git_dir_is_main = call.git_dir is not None and _is_main_git_dir(call.git_dir, anchors)
     if sub in ('init', 'clone'):
         words = call.rest_words
-        k = 0
+        # #472 差し戻し 2 (ユーザー決定): `--separate-git-dir` (= あり / なし・省略形・どの位置でも) を伴う init / clone は
+        # 行き先・cwd・前の段に関係なく DENY。行き先の状態 (フック時点の `.git`) で決める方式は、前の段が実行時に
+        # 行き先へ `.git` を作る形 (`git worktree add --detach $S/nw && git init --separate-git-dir=$S/gd $S/nw`) で漏れる。
+        # 展開できない語の中の `--separate-git-dir` も同じ (語の文字列で見る)。
+        if any(_option_matches(w, _SEPARATE_GIT_DIR, 4) for w, _ok in words):
+            return DENY_
         targets = []
-        has_sep = False
-        while k < len(words):
-            w, ok = words[k]
-            if _option_matches(w, '--separate-git-dir', 4):
-                has_sep = True
-                if '=' in w:
-                    v, vok = w.split('=', 1)[1], ok
-                    k += 1
-                elif k + 1 < len(words):
-                    v, vok = words[k + 1]
-                    k += 2
-                else:
-                    return UNCERTAIN_
-                p = _abs(v, call.base) if (vok and v) else None
-                if p is None:
-                    return UNCERTAIN_
-                if _is_main_git_dir(p, anchors):
-                    return DENY_
-                continue
+        for w, ok in words:
             if not ok:
                 return UNCERTAIN_
             if sub == 'init' and not w.startswith('-'):
                 targets.append(w)
-            k += 1
         if sub == 'clone':
             return None
         if git_dir_is_main:
@@ -772,10 +759,6 @@ def _binds_main_git_dir(call, anchors):
                     return DENY_
             if _is_main_git_dir(t, anchors):
                 return DENY_
-            if has_sep:
-                r = _existing_dotgit_binds_main(t, anchors)
-                if r is not None:
-                    return r
         return None
     if sub == 'worktree' and git_dir_is_main:
         return DENY_
@@ -820,30 +803,6 @@ def _binds_main_git_dir(call, anchors):
             if gd is None or _is_main_git_dir(gd, anchors) or _is_main_git_dir(_common_dir(gd), anchors):
                 return DENY_
         return None
-    return None
-
-
-def _existing_dotgit_binds_main(t, anchors):
-    """#472 差し戻し 1 (P1): `git init --separate-git-dir=<どこでも> [<t>]` は、t に**すでに** `.git` があれば
-    その repo を再初期化し、git dir を <どこでも> へ移して t/.git を「gitdir: <どこでも>」のファイルに置き換える。
-    t/.git が主 checkout の git dir か、commondir が主 checkout の git dir である linked worktree の `.git` ファイル
-    なら、移されるのは主 checkout の git dir (Yuki の実地: W から打つと T/.git が `gitdir: <x>` のファイルになった)。
-
-    t の真下の `.git` だけを見る (上へは探さない。git init は上へ探さず、`.git` が無ければ t に新しい repo を作る)。
-    DENY_ = 主 checkout の git dir を移す / UNCERTAIN_ = `.git` はあるが読めない / None = `.git` が無い・独立の repo。"""
-    dotgit = os.path.join(t, '.git')
-    if not os.path.lexists(dotgit):
-        return None
-    if os.path.isdir(dotgit):  # symlink の先がディレクトリでも realpath で同じ判定
-        gd = os.path.realpath(dotgit)
-    elif os.path.isfile(dotgit):
-        gd = _read_gitdir_file(os.path.realpath(dotgit))
-        if gd is None:
-            return UNCERTAIN_
-    else:
-        return UNCERTAIN_
-    if _is_main_git_dir(gd, anchors) or _is_main_git_dir(_common_dir(gd), anchors):
-        return DENY_
     return None
 
 
@@ -1133,10 +1092,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         # 動くなら、評価器は答えを出さず UNCERTAIN (= 文字列判定の答え)。DENY は足さない (誤爆を増やさない)。
         seg_text = ' '.join(w for w, _ in words)
         string_destructive = bool(DESTRUCTIVE_VERB_RE.search(seg_text))
-        # §17.21: 文字列判定の「結び付け」(string_binds_git_dir) も文字列判定の集合に入る。git が先頭の segment では
-        # 評価器自身が同じ語 (init / clone の --separate-git-dir・config の core.worktree / core.bare) を
-        # _binds_main_git_dir で行き先まで確かめるので、食い違いの印には足さない (足すと主 checkout で
-        # 独立の repo を作る init まで UNCERTAIN = 文字列判定の DENY になる)。git でない先頭 (env git … 等の包み) では足す。
+        # §17.21: 文字列判定の「結び付け」(string_binds_git_dir) も文字列判定の集合に入る。git が先頭で sub が
+        # init / clone / config の segment では評価器自身が同じ語 (init / clone の --separate-git-dir は常に DENY・
+        # config の core.worktree / core.bare は書き先まで) を _binds_main_git_dir で確かめるので、食い違いの印には
+        # 足さない。git でない先頭 (env git … 等の包み) と、git が先頭でも sub が他 (`git --separate-git-dir=x init`
+        # のように sub の前に置いた形) では足す (UNCERTAIN = 文字列判定の DENY)。
         string_binding = string_binds_git_dir(seg_text)
         cur_before = cur
         k = 0
@@ -1168,6 +1128,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             call = _git_effective_dir(args, cur)
             # §17.21: 主 checkout の git dir を結び付ける git は、破壊的な動詞でなくてもそれ自体が主 checkout を壊しうる
             bind = _binds_main_git_dir(call, anchors)
+            if string_binding and call.sub not in ('init', 'clone', 'config'):
+                uncertain = True
             if bind == DENY_:
                 return DENY_
             if bind == UNCERTAIN_:

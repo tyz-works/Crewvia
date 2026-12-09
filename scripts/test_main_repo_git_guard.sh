@@ -807,6 +807,10 @@ echo "--- Test 40 (§17.21 P3-c): 主 checkout の git dir を結び付ける gi
 # cwd=W (= .claude/worktrees/test-mission/t001-slug) から ../../../../.git = TARGET_DIR/.git。git init は scripts/.git を
 # 「gitdir: TARGET_DIR/.git」として実行時に作るので、後ろの checkout は主 checkout の HEAD を動かす (Yuki が fixture で実地確認)。
 _T40_REL='../../../../.git'
+# 主 checkout の HEAD (branch 名と commit) を先に記録して後で比べる。branch 名は git の init.defaultBranch 次第
+# (CI の git は未設定で master・手元は main) なので名前を決め打ちしない (#472 の CI の赤)。
+_T40_HEAD_BEFORE="$(git -C "$FAKE_TARGET" symbolic-ref -q HEAD) $(git -C "$FAKE_TARGET" rev-parse HEAD)"
+_t40_head_now() { echo "$(git -C "$FAKE_TARGET" symbolic-ref -q HEAD) $(git -C "$FAKE_TARGET" rev-parse HEAD)"; }
 # 相対の行き先は cwd ごとに指す場所が違う: W と .cwd 無し (文字列判定) で ../../../../.git、W/scripts で ../../../../../.git。
 for pair in "$_CWD_WT|${_T40_REL}" "|${_T40_REL}" "$_CWD_WT/scripts|../${_T40_REL}"; do
   d=${pair%%|*}; rel=${pair#*|}
@@ -867,7 +871,7 @@ for c in 'git checkout -b y' 'git commit -m m' 'git reset --hard'; do
   STDOUT=$(_run_cwd "cd t40-bound && $c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_blocked "cwd=worktree: cd t40-bound && $c" "$EXIT" "$STDOUT"
 done
-if [ "$(git -C "$FAKE_TARGET" rev-parse --abbrev-ref HEAD)" = main ] && [ ! -e "$_CWD_WT/scripts/.git" ] && [ ! -e /tmp/t40-out ]; then
+if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_CWD_WT/scripts/.git" ] && [ ! -e /tmp/t40-out ]; then
   pass "Test 40 の fixture は変わっていない (hook は何も実行しない)"
 else
   fail "Test 40 の fixture が変わった"
@@ -891,6 +895,70 @@ for pair in "$FAKE_TARGET|${_T40_REL}" "$_CWD_WT/scripts|${_T40_REL}" "$FAKE_TAR
   STDOUT=$(_run_cwd "git init --separate-git-dir=${rel} t40-new" "$d" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: git init --separate-git-dir=${rel} t40-new (主 checkout の git dir でない)" "$EXIT" "$STDOUT"
 done
+
+echo "--- Test 41 (#472 差し戻し 1 P1): linked worktree / 主 checkout を再初期化する init --separate-git-dir は deny ---"
+# 行き先 (引数・無ければ -C 後の位置) に .git がすでにあり、それが主 checkout の git dir か、commondir が主 checkout の
+# git dir である linked worktree の .git ファイルなら、git dir の移動先がどこでも主 checkout の git dir が移る
+# (Yuki の実地: cwd=W で init --separate-git-dir=<x> を打つと T/.git が「gitdir: <x>」のファイルになった)。
+_T41_GD="$TMPDIR_TEST/t41-newgd"
+_T41_W2="$FAKE_TARGET/.claude/worktrees/m/t"
+for pair in "$_CWD_WT|git init --separate-git-dir=${_T41_GD}" \
+            "$_CWD_WT|git init --separate-git-dir ${_T41_GD}" \
+            "$_CWD_WT|git init --separate-git-dir=../newgd ." \
+            "$_CWD_WT|git init --sep=${_T41_GD} ." \
+            "$_CWD_WT|git -C scripts init --separate-git-dir=${_T41_GD} .." \
+            "$_CWD_WT|git init --separate-git-dir=${_T41_GD} ../../m/t" \
+            "$_CWD_WT/scripts|git init --separate-git-dir=${_T41_GD} .." \
+            "$_CWD_WT/scripts|git -C .. init --separate-git-dir=${_T41_GD}" \
+            "$FAKE_TARGET|git init --separate-git-dir=${_T41_GD}" \
+            "$FAKE_TARGET|git -C .claude/worktrees/m/t init --separate-git-dir=${_T41_GD}" \
+            "|git init --separate-git-dir=${_T41_GD} ${_CWD_WT}" \
+            "|git init --separate-git-dir=${_T41_GD} \$TARGET_DIR/.claude/worktrees/m/t" \
+            "|git -C ${_T41_W2} init --separate-git-dir=${_T41_GD}" \
+            "|git init --separate-git-dir=${_T41_GD} \$TARGET_DIR"; do
+  d=${pair%%|*}; c=${pair#*|}
+  STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+done
+# 行き先に .git が無い = 新しい repo (cwd=W/scripts で行き先なし。Yuki 確認) / 素の init・init --bare は T を変えない (Yuki 確認)
+for pair in "$_CWD_WT/scripts|git init --separate-git-dir=${_T41_GD}" \
+            "$_CWD_WT|git init --separate-git-dir=${_T41_GD} scripts/t41-new" \
+            "$_CWD_WT|git init" "$_CWD_WT|git init --bare" "$_CWD_WT|git init ." \
+            "$_CWD_WT/scripts|git init"; do
+  d=${pair%%|*}; c=${pair#*|}
+  STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c (主 checkout の git dir を移さない)" "$EXIT" "$STDOUT"
+done
+echo "--- Test 42 (#472 差し戻し 1 P3-1): --work-tree が主 checkout なら repo が決まらなくても deny ---"
+for c in 'git --work-tree="$TARGET_DIR" checkout -b y' 'git --work-tree=$TARGET_DIR checkout -b y' \
+         "git --work-tree=${FAKE_TARGET} reset --hard" 'git --work-tree "$TARGET_DIR" switch -c y'; do
+  for d in "" "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 43 (#472 差し戻し 1 P3-2): config の core.worktree / core.bare は key だけなら読み取り = OK・書き込みは deny ---"
+for c in 'git config core.bare' 'git config core.worktree' 'git config --show-origin core.worktree' \
+         'git config --type=bool core.bare' 'git config --type bool core.bare' 'git config --local core.bare'; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c (読み取り)" "$EXIT" "$STDOUT"
+  done
+done
+for c in 'git config --unset core.worktree' 'git config --unset-all core.bare' 'git config set core.bare true' \
+         'git config unset core.worktree' 'git config --worktree core.bare true' 'git config --local core.worktree /tmp/x' \
+         'git config --type=bool core.bare true' 'git config --add core.worktree /tmp/x'; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c (書き込み)" "$EXIT" "$STDOUT"
+  done
+done
+if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] \
+    && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
+  pass "Test 41-43 の fixture は変わっていない (hook は何も実行しない)"
+else
+  fail "Test 41-43 の fixture が変わった"
+fi
 
 echo ""
 echo "================================"

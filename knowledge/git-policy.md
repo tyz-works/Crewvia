@@ -1260,7 +1260,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 - hook (`pre-tool-use.sh`) は入力 JSON の `.cwd` を `jq` で取り、あれば `lib_main_repo_git_guard.py --cwd <abs>` に渡す（無い・空なら付けない。hook プロセスの `$(pwd)` は使わない）。`--cwd` に値が無ければ rc 2（hook は fail-closed）。
 - lib は `evaluate_by_cwd()` を追加した。コマンドを引用符・ヒアドキュメント・`( )` を意識した語に割り（`$VAR` / `${VAR}` は `TARGET_DIR` / `CREWVIA_REPO_ROOT` / `CREWVIA_REPO` だけ展開。二重引用符の中も展開）、`cd` / `pushd` / `git -C` / `--git-dir` / `--work-tree` で「その git が走るディレクトリ」を追う。破壊的な git（`DESTRUCTIVE_VERB_RE` と同じ動詞の集合: checkout / switch / reset / merge / rebase / commit / clean / stash / `branch -D` / `worktree add`）の実効ディレクトリ（realpath）が anchor（crewvia の主 checkout・`--target-dir` があればその主 checkout）の配下で、かつ `<anchor>/.claude/worktrees/` の外なら DENY。
 - 結果は 3 値: **DENY**（確定）/ **OK**（破壊的な git が全部解決でき、どれも主 checkout の外。文字列判定の誤爆を上書きして OK にする）/ **UNCERTAIN**（従来の文字列判定の答えをそのまま使う）。
-- UNCERTAIN になる条件: 破壊的 git の実効ディレクトリが決まらない（`.cwd` が無く cd も無い・cd の行き先が知らない変数 / コマンド置換 / `cd -`）・引用符が閉じない・コマンド置換の中に `git` がある・`git` が先頭の語でない形（`sudo git` / `xargs git` 等。数が合わない）。「git かどうか」は語の basename で見る（`git` そのもの、または `/` を含み basename が `git` の語 = `/usr/bin/git` / `./git`）。先頭の語の数え（handled）と全体の数え（all）の両方が同じ判定 `_is_git_word` を使う（片方だけ文字どおりの `git` で数えると `cd $TARGET_DIR && /usr/bin/git checkout -b x` が数の一致で OK になり、文字列判定の DENY から退行した。t002 の P2・Test 30b）。
+- UNCERTAIN になる条件: 破壊的 git の実効ディレクトリが決まらない（`.cwd` が無く cd も無い・cd の行き先が知らない変数 / コマンド置換 / `cd -`）・引用符が閉じない・コマンド置換の中に `git` がある。§17.18 から、破壊的な git が全部解決できても、コマンド全体が許可リストの素直な形でなければ UNCERTAIN（`sudo git` / `xargs git` / `git${IFS}checkout` 等）。「git かどうか」は語の basename で見る（`git` そのもの、または `/` を含み basename が `git` の語 = `/usr/bin/git` / `./git`）。（#468 は先頭の語の数と全体の数の一致も見ていたが、§17.18 で許可リストに置き換えて消した。Test 30b の `cd $TARGET_DIR && /usr/bin/git checkout -b x` は評価器が git として追って DENY）。
 
 **17.17.2 解決できないときの向き（決定）**: **文字列判定に倒す = 今までと同じ答え**。誤爆の評価: UNCERTAIN を DENY にすると `cd "$(git rev-parse --show-toplevel)" && git commit`（worktree での正当な作業）まで止まり、Worker が一切作業できなくなる（§17.6 の最重要の誤爆）。OK に倒しても、新たに増える見逃しは「cd の行き先を変数・置換で隠す」形だけで、それは文字列判定が元から見逃していた形（今回の改善で悪化はしない）。事故 A は意図せず起きるものなので、素の形（cwd が主 checkout・相対 cd・引用符）を確実に止めるほうを優先した。
 
@@ -1286,41 +1286,51 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 | Director・TASK_ID 未解決 | 対象外 | hook の入口で先に抜ける（今までどおり） |
 | anchor に `.git` ディレクトリが無い | 効かない側 | t014 と同じ判断 |
 
-**17.17.5 既知の限界（残るもの。§17.18 で `git${IFS}checkout` 系の退行は閉じた）**: 変数に代入してから使う形（`R=$X; cd $R && git …`）・`sudo git` / `xargs git` / `bash -c '…'` のように git が先頭の語でない形（評価器は追わず、§17.18 の数の照合で必ず UNCERTAIN = 文字列判定に倒れる。`${IFS}` でつないでも同じ。参照が文字列に無ければ通る。`/usr/bin/git` のようにパスで書いた git は先頭の語なら git として追う = 限界ではない）・引用符でつないだ git（`"g"it`）・glob（`g?t`）・変数経由（`$G`）は、旧 26e95a0 と同じく見逃す（退行ではない）・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
+**17.17.5 既知の限界（残るもの。§17.18 の許可リストで `git${IFS}checkout` 系の退行は閉じた）**: 評価器が OK を確定させるのは §17.18 の素直な形だけで、それ以外は文字列判定 (26e95a0 と同じ答え) に倒れる。だから残る見逃しは文字列判定が元から見逃していた形だけ: 変数に代入してから使う形（`R=$X; cd $R && git …`）・引用符でつないだ git（`"g"it`）・glob（`g?t`）・変数経由（`$G`）・前の Bash 呼び出しで書いたスクリプトの実行・`cd` の行き先のコマンド置換・`.cwd` が前の Bash 呼び出しの cd を反映しない場合（下の注）。一次防御は worker.md の手順（`worktree_path` で作業）のまま。
 
 **17.17.6 `.cwd` の実測について（注意）**: Claude Code の PreToolUse の入力 JSON の共通欄に `cwd` がある（公式の hook 仕様）。ただし「前の Bash 呼び出しの `cd` を反映するか」の**実測は、この実装の Worker 環境では取れなかった**（hook の stdin を写すための入れ子の `claude -p` が auto mode に拒否された）。反映しない（セッション起動時の cwd のまま）場合、worktree に cd 済みの Worker の素の `git commit` が **誤拒否**される（cwd=主 checkout に見えるため）。**merge 前に人が 1 回実測すること**: 一時 settings の `PreToolUse` で stdin を `tee` する hook を足し、`pwd` → `cd sub` → `pwd` の 3 回の Bash 呼び出しで `.cwd` が `sub` に変わることを確かめる。変わらなければこの PR は merge せず、`--cwd` を渡す行（`_MRG_CWD_ARGS`）だけ外せば従来の挙動に戻る（lib は cwd 無しで今までどおり）。
 
 **17.17.7 戻し方**: PR revert → `scripts/sync-main-checkout.sh`（hook は呼び出しのたびに読まれるので restart 不要）。cwd だけ止めるなら hook の `_MRG_CWD_ARGS` を空にする（lib は `--cwd` 無しで §17.16 と同じ文字列判定 + 絶対パス / 知っている変数の cd 追跡）。
 
-### 17.18 cwd 評価器の OK は「全部の git を解釈できたとき」だけ (20261209-git-guard-cwd-ifs t001)
+### 17.18 cwd 評価器の OK は「素直な形」のときだけ (許可リスト方式。20261209-git-guard-cwd-ifs t001)
 
-**退行**: §17.17 (#468) の評価器は語を空白で割るので、cwd=W で `cd $TARGET_DIR && git${IFS}checkout -b x` の `git${IFS}checkout` が 1 語になり git として数えられない (handled=0 == all=0)。OK を確定させ、文字列判定の DENY (26e95a0 では DENY) を上書きしていた。
+**退行**: §17.17 (#468) の評価器は語を空白で割るので、cwd=W で `cd $TARGET_DIR && git${IFS}checkout -b x` の `git${IFS}checkout` が 1 語になり git として数えられない (handled=0 == all=0)。そのため OK を確定させ、文字列判定の DENY (26e95a0 では DENY) を上書きしていた。
 
-**不変条件**: 評価器が OK で文字列判定の DENY を上書きしてよいのは、**引用符の外に git の語として現れた数 == 評価器が解釈した git の呼び出しの数** のときだけ。一致しなければ UNCERTAIN (文字列判定に任せる)。
-- 数え方 (`_GIT_TOKEN_RE`): 境界に英数字・`.`・`_`・`-`・`/` を含めない (`t001-git-foo`・`git-lfs`・`notes/git.md`・`.git`・`git/` は数えない)。例外は 2 つ。左の `/` は境界にする (`/usr/bin/git${IFS}checkout` を数える)。左の `-` は直前が英数字・`.` のときだけ名前の続きとみなす (`${G:-git}` は数える)。
-- **語の位置は問わない**。初版 (33ffb5f) は先頭の語だけを見ていたので、`sudo` / `xargs` / `env` / `nice` / `timeout` / `eval` / `bash -c` / `find -exec` の後ろの `git${IFS}checkout` が OK のまま通っていた (t002 の P1)。
-- 引用符の中身・既知の変数の展開結果・コメントは数えない (tokenizer の `bare`。バックスラッシュは外した後の字で見るので `g\it` も数える)。
-- ヒアドキュメントの本文は、コマンドのどこかにシェルに渡しうる語 (`_SHELL_LIKE`: `bash` / `sh` / `eval` / `xargs` / `env` / `sudo` / `ssh` …) があるときだけ数える (`bash <<EOF` / `cat <<EOF | sh`)。plan.sh の Result のような説明文の本文は数えない (#468 の Test 34 を保つ)。
-- here-string の `<<<` を heredoc と誤読して、続く語を区切り語として飲み込んでいた tokenizer の不具合も直した (`bash <<< git${IFS}checkout`)。
+**数える方式をやめた経緯**: 最初の 2 版 (33ffb5f / 8bba848) は「引用符の外の git の出現数 == 評価器が解釈した git の数」で OK を決めた。t002 の 2 回目のレビューで、書き方の数だけ穴が出た。`git''${IFS}checkout` (引用の跡が境界の判定で語の文字になり数え漏れる)、`"git" status; … && git${IFS}checkout` (解釈できた引用の git 1 つ分を、解釈できない git が埋めて合計が相殺する)、`cat <<EOF > x.sh` の後に `./x.sh` (シェルの語の拒否一覧から漏れる)。ユーザー決定 (12-09) で、許可する形を列挙してそれ以外を全部ダメにする方式に変えた。
 
-**26e95a0 (旧) / #468 / 初版 33ffb5f / 修正後 の比較** (cwd=W / T / 無し の 3 通りとも同じ。前置きは `cd $TARGET_DIR && `。sudo は管理者権限で実行する前置き):
+**不変条件**: 評価器の OK が文字列判定の DENY を上書きしてよいのは、コマンド全体が `_is_plain` の許可リストの形のときだけ。素直でなければ UNCERTAIN (= #468 前と同じ文字列判定の答え)。git の数は数えない。DENY の判定 (実効ディレクトリの追跡) は #468 と同じで、素直かどうかに関わらず確定する。だから答えは常に「#468 の答え」か「文字列判定 (= 26e95a0) の答え」のどちらかになる。#468 で OK だった形が DENY に変わるのは、26e95a0 でも DENY だった形に限られる (構造上そうなる。総当たりでも確かめた)。
 
-| 入力 | 旧 | #468 | 33ffb5f | 修正後 |
+**素直な形の定義** (`hooks/lib_main_repo_git_guard.py` の `_plain_segments` / `_plain_segment`):
+- 区切り: `&&` `||` `;` `|` 改行 だけ。`&` 単独 (背景実行)・`(` `)` (サブシェル)・`{ }`・`#` (コメント) は素直でない。
+- 語は次の 2 種類だけ。(a) 裸の語: 安全な文字 `A-Za-z0-9 _ . / : = @ % + , ~ ^ -` だけで書いた語。先頭にだけ既知の変数 (`$TARGET_DIR` / `${CREWVIA_REPO_ROOT}` 等。値が空でない) を置ける。(b) 1 つの引用だけで出来た語: `'…'`、または中に `$` `` ` `` `\` を含まない `"…"`。`git commit -m "fix git checkout handling"` は素直。語の中の `$` `` ` `` `\` `{` `}` `*` `?` `[` `]` `!` や、語にくっついた引用 (`git''` / `"git"x` / `''git` / `-m"x"`) は素直でない。
+- segment の先頭は次のどれか。
+  - `cd`: `-P` / `-L` と、裸の行き先 1 つ (`cd -` は不可)。
+  - git: `git`、または `/usr/bin/git` のような絶対パス。サブコマンドの前に置けるのは `-C <裸の語>` と `--no-pager` / `-P` / `--no-optional-locks` だけ (`-c` は不可。`-c alias.co=checkout co` は別名で動詞を隠せる)。サブコマンドは裸の英小文字。
+  - 副作用の無い読み取りコマンド: `cat` `ls` `pwd` `echo` `printf` `head` `tail` `wc` `grep` `rg` `diff` `stat` `file` `realpath` `basename` `dirname` `true` `sort` `uniq`。
+  - plan.sh (`…scripts/plan.sh`)。
+  - これ以外 (`env` / `xargs` / `eval` / `sh -c` / 管理者権限の前置き / `nice` / `timeout` / `find -exec` / `command` / `exec` / `time` / `./x.sh` / `X=1` の前置き …) は全部素直でない。
+- ヒアドキュメント: plan.sh の `--result-file -` に渡すときだけ (説明文の受け手。#468 Test 34)。区切り語を引用しない形 (本文が展開される) なら、本文に `$` `` ` `` `\` が無いこと。here-string (`<<<`) は素直でない。
+- リダイレクト: `N>&M` と `>/dev/null` (`2>` / `>>` / `&>`) だけ。ファイルへの書き出しと `<` は素直でない。
+- 33ffb5f / 8bba848 の数える仕組み (`_GIT_TOKEN_RE` / `_SHELL_LIKE` / `bare` / `heredoc_bodies`) と #468 の `handled_git != all_git` は消した。判定の系統は許可リスト 1 つだけ。tokenizer が here-string の `<<<` を heredoc と誤読していた不具合の修正は残した。
+
+**旧 26e95a0 / #468 f5c4a48 / 8bba848 / 許可リスト の比較** (D = DENY・O = OK。前置きは `cd $TARGET_DIR && `。cwd=W / T / 無し の 3 通りとも同じ。sudo は管理者権限の前置き):
+
+| 入力 | 旧 | #468 | 8bba848 | 許可リスト |
 |---|---|---|---|---|
-| `git${IFS}checkout -b x` / `git$IFS checkout` / `git$'\x20'checkout` / `{git,checkout,-b,x}` / `${G:-git} checkout` / `git$(echo) checkout` / `/usr/bin/git${IFS}checkout` | DENY | OK | DENY | DENY |
-| `\git${IFS}…` / `git\ checkout` / `git${IFS:0:1}…` / `git$'\t'…` / `(git${IFS}…)` / `x=1 git${IFS}…` / `command`・`exec`・`nohup`・`time`・`if … then`・`for … do` の後ろ / `git{,}${IFS}…` | DENY | OK | DENY | DENY |
-| `sudo git${IFS}checkout -b x` / `sudo -u me git$IFS checkout` | DENY | OK | **OK** | DENY |
-| `xargs git${IFS}…` / `echo x \| xargs -I{} git${IFS}…` | DENY | OK | **OK** | DENY |
-| `env git${IFS}…` / `nice git${IFS}…` / `timeout 5 git${IFS}…` / `eval git${IFS}…` | DENY | OK | **OK** | DENY |
-| `bash -c git${IFS}checkout${IFS}-b${IFS}x` / `find . -exec git${IFS}checkout -b x \;` | DENY | OK | **OK** | DENY |
-| `sudo /usr/bin/git${IFS}checkout` / `env /usr/bin/git${IFS}checkout` (先頭以外の語のパスの git) | DENY | OK | **OK** | DENY |
-| `bash <<EOF` + 本文 `git checkout -b x` / `cat <<EOF \| sh` + 同じ本文 | DENY | OK | **OK** | DENY |
-| `bash <<< git${IFS}checkout` | DENY | OK | **OK** | DENY |
-| `git<TAB>checkout -b x` / `git checkout -b x` / `env git checkout -b x` | DENY | DENY | DENY | DENY |
-| `g\it${IFS}checkout` / `g?t checkout` / `git;checkout` / `bash -c "git …"` / `"g"it${IFS}…` / `G=git; $G checkout` | OK | OK | OK | OK (旧も見逃し・退行ではない) |
-| `cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit` (t001-git-foo の worktree も) | DENY | OK | OK | OK (P3-2 の意図した解消) |
-| `./scripts/plan.sh done … <<'X'` + 本文に `cd $TARGET_DIR && git checkout -b x` | DENY | OK | OK | OK (#468 Test 34 の意図した解消) |
+| `git${IFS}checkout -b x` / `sudo git${IFS}…` / `bash <<EOF` (本文 `git checkout -b x`) と t001 の 2 回目の表で旧=D だった行 | D | O | D | D |
+| P1-a: `git''${IFS}checkout` / `git""${IFS}…` / `git''$IFS checkout` / `git""$'\x20'checkout` / `env git''${IFS}…` / `xargs git""${IFS}…` / `(git''${IFS}…)` / `find . -exec git''${IFS}… \;` / `{git'',checkout,-b,x}` / `''git${IFS}…` | D | O | **O** | D |
+| P1-b: `"git" status; …git${IFS}checkout` / `git'' status; …` / `/usr/bin/"git" log; …` / `"git" status; … env git${IFS}…` | D | O | **O** | D |
+| P2: `cat <<EOF > x.sh` (本文 `git checkout -b x`) の後に `./x.sh` / `tee x.sh <<EOF` の後に `chmod +x x.sh && ./x.sh` | D | O | **O** | D |
+| 別名: `git -c alias.co=checkout co -b x` | D | O | **O** | D |
+| `g?t checkout` / `"g"it${IFS}…` | O | O | O | O (旧も見逃し・退行ではない) |
+| `cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit` | D | O | O | O (P3-2 の意図した解消) |
+| `./scripts/plan.sh done … --result-file - <<'X'` (本文に `cd $TARGET_DIR && git checkout -b x`) | D | O | O | O (#468 Test 34 の意図した解消) |
+| cwd=W で `git commit -m "fix git checkout handling"` / `/usr/bin/git commit` / `git'' commit` / `cat notes/git.md && git status` | O | O | O | O |
 
-**総当たり**: 前置き 4 (`cd $TARGET_DIR &&` / `cd "$TARGET_DIR";` / `pushd $TARGET_DIR &&` / `cd $CREWVIA_REPO_ROOT &&`) × 包み 21 (なし・sudo・env・xargs・nice・timeout・eval・`bash -c`・command・`!`・exec・nohup・time・`x=1`・stdbuf・ionice・chronic・watch・flock …) × git の書き方 9 (`git` / `/usr/bin/git` / `\git` / `./git` / `git{,}` / `g\it` / `gi\t` / `${X:-git}` / `{git,}`) × 区切り 8 (`${IFS}` / `$IFS ` / `$'\x20'` / `\ ` / タブ / 空白 / `${IFS:0:1}` / `$'\t'`) × 動詞 6 × cwd 3 = 108,864 通りで、「旧=DENY かつ修正後=OK」は 0 件。誤爆の側は、#468 で OK だった worktree の作業 (引用の説明文・`git log --grep git`・コメント・説明文のヒアドキュメント・`t001-git-foo`・`git-lfs`・`../git-tools`) を #468 と修正後で並べ、答えの変わる形が無いことを確かめた。
+**総当たり** (lib を importlib で 4 つ並べ、`decide()` に同じ入力を流した): 前置き 4 (`cd $TARGET_DIR &&` / `cd "$TARGET_DIR" &&` / `cd $TARGET_DIR;` / `cd $TARGET_DIR` + 改行) × 包み 31 (なし・管理者権限 2 形・env・nice・timeout・eval・xargs・`echo x |` xargs・command・exec・nohup・time・`x=1`・`if … then`・`( )`・`bash -c`・`sh -c`・find -exec・`!`・`{ }`・引用で書いた git を前に 1 つ足す 3 形 (`"git" status;` / `git'' status;` / `/usr/bin/"git" log;`)・builtin・watch・strace・doas・chronic・unbuffer) × git の書き方 17 (`git` / `/usr/bin/git` / `\git` / `g\it` / `git''` / `git""` / `''git` / `""git` / `'git'` / `"git"` / `g''it` / `{git,}` / `g?t` / `g[i]t` / `$'git'` / `${G:-git}` / `git{,}`) × 区切り 12 (空白 / `${IFS}` / `$IFS` / `$'\x20'` / `$'\t'` / タブ / `\ ` / `${IFS:0:1}` / `''${IFS}` / `""$IFS` / ` '' ` / `\` 改行) × 動詞 7 に、ファイルに書いて `./x.sh` で実行する形・`bash <<EOF`・`cat <<EOF | sh`・`bash <<<`・plan.sh のヒアドキュメントの中のコマンド置換・`git -c` 別名を加え、cwd 3 通りで 514,326 通り。「旧=DENY かつ許可リスト=OK」は意図した 2 形 (× cwd 3) だけ。「#468=OK かつ許可リスト=DENY かつ旧=OK」は 0 件。
 
-**結論**: 「旧=DENY かつ修正後=OK」で残るのは、#468 が意図して直した 2 形 (P3-2・説明文のヒアドキュメント) だけ。テスト: `scripts/test_main_repo_git_guard.sh` Test 39 / 39b / 39c / 39d (39c は初版 33ffb5f の lib で 45 件が赤)。
+**誤爆の側**: #468 (f5c4a48) で OK だった worktree の作業 (`scripts/test_main_repo_git_guard.sh` の OK の行・Test 29〜38・30b・39d と、`git log --grep git`・コメント・`git'' commit`・`"git" commit`・`git log 2>&1 | tail -5` 等) を #468 と許可リストに並べ、cwd 3 通りで「OK → DENY」に変わった形は 0 件。
+
+**テスト**: `scripts/test_main_repo_git_guard.sh` Test 39e (P1-a / P1-b / P2 / `''git` / `command git${IFS}` / `git -c` 別名 / plan.sh のヒアドキュメントの中の置換。それぞれ cwd 3 通り) と Test 39f (誤爆しない形)。赤の確認: lib を 8bba848 の版に入れ替えると 186 passed / 51 failed。
+
+**17.18.1 既知の限界**: 許可リストは評価器の OK を絞るだけで、文字列判定が元から見逃す形 (`g?t` / `"g"it` / `G=git; $G` / 変数への代入経由 / 前の Bash 呼び出しで書いたスクリプトの実行) は 26e95a0 と同じく見逃す (退行ではない)。素直でない worktree の作業 (`env git commit` 等) は文字列判定に倒れる。参照 (`cd $TARGET_DIR` 等) が文字列に無ければ今までどおり OK。

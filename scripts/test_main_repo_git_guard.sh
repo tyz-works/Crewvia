@@ -599,6 +599,47 @@ for c in "${_t39c[@]}"; do
     _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
   done
 done
+echo "--- Test 39e (§17.18 許可リスト): 素直でない形は評価器が OK を確定させない (t002 2 回目 P1-a / P1-b / P2・包み) ---"
+_t39e=("cd \$TARGET_DIR && git''\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git\"\"\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git''\$IFS checkout -b x"
+       "cd \$TARGET_DIR && git\"\"\$'\\x20'checkout -b x"
+       "cd \$TARGET_DIR && env git''\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && xargs git\"\"\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && (git''\${IFS}checkout -b x)"
+       "cd \$TARGET_DIR && find . -exec git''\${IFS}checkout -b x \\;"
+       "cd \$TARGET_DIR && {git'',checkout,-b,x}"
+       "\"git\" status; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "git'' status; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "/usr/bin/\"git\" log; cd \$TARGET_DIR && git\${IFS}checkout -b x"
+       "\"git\" status; cd \$TARGET_DIR && env git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && cat <<EOF > x.sh
+git checkout -b x
+EOF
+./x.sh"
+       "cd \$TARGET_DIR && tee x.sh <<EOF
+git checkout -b x
+EOF
+chmod +x x.sh && ./x.sh"
+       "cd \$TARGET_DIR && ''git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && command git\${IFS}checkout -b x"
+       "cd \$TARGET_DIR && git -c alias.co=checkout co -b x"
+       "cd \$TARGET_DIR && ./scripts/plan.sh done t1 --result-file - <<EOF
+\$(git\${IFS}checkout -b x)
+EOF")
+for c in "${_t39e[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39f (§17.18 許可リスト): 素直な worktree の作業・素直でなくても文字列判定で OK の形は誤爆させない ---"
+for c in "git'' commit -m m" '"git" commit -m m' 'git log 2>&1 | tail -5' 'git status && git diff --stat' \
+         'git log --grep git' 'git commit -m m # git checkout' \
+         'cd $TARGET_DIR && git log --oneline -3 && cd .claude/worktrees/m/t && git checkout -b y'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
 echo "--- Test 39d: 境界に - . _ / を含めない (パスの部品・git-lfs・説明文のヒアドキュメントは誤爆させない) ---"
 for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m m' \
          'ls ../git-tools && git commit -m m' 'git-lfs pull && git commit -m m' \

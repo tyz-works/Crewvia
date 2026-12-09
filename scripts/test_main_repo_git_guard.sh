@@ -640,6 +640,56 @@ for c in "git'' commit -m m" '"git" commit -m m' 'git log 2>&1 | tail -5' 'git s
   STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
 done
+echo "--- Test 39g (t003 / #469 レビュー P1-1): cd が効いたと構造で言えない形は評価器が OK を確定させない ---"
+_t39g=("cd \$TARGET_DIR || cd .claude/worktrees/m/t && git checkout -b x"
+       "cd \$TARGET_DIR && true || cd .claude/worktrees/m/t; git commit -m x"
+       "cd \$TARGET_DIR && grep -q nomatch README.md && cd .claude/worktrees/m/t; git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/nonexistent; git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/nonexistent
+git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/nonexistent || git checkout -b x"
+       "cd \$TARGET_DIR && cd .claude/worktrees/m/t | cat; git checkout -b x"
+       "cd \$TARGET_DIR && cat x | cd .claude/worktrees/m/t && git checkout -b x"
+       "cd \$TARGET_DIR && echo hi | cd .claude/worktrees/m/t; git reset --hard")
+for c in "${_t39g[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39h (t003 / #469 レビュー P1-2): 文字列判定が破壊的とみなす git は評価器も確かめる (食い違えば文字列判定) ---"
+_t39h=("cd \$TARGET_DIR && git pull --rebase"
+       "git -C \$TARGET_DIR pull --rebase"
+       "cd \$TARGET_DIR && git pull --no-rebase origin main"
+       "cd \$TARGET_DIR && git checkout-index -a -f"
+       "cd \$TARGET_DIR && git revert --no-commit HEAD"
+       "cd \$TARGET_DIR && git cherry-pick --no-commit abc123")
+for c in "${_t39h[@]}"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d:-none}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 39i (t003): worktree の日常の形・#468 で意図して OK にした形は OK のまま ---"
+for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m' \
+         'cd $TARGET_DIR && cd .claude/worktrees/m/t && git pull --rebase' \
+         'cd $TARGET_DIR && cd .claude/worktrees/m/t && git commit -m m || echo fail' \
+         "git add -A && git commit -m \"\$(cat <<'EOF'
+msg
+EOF
+)\"" \
+         'git push -u origin HEAD' 'git fetch origin && git merge origin/main' \
+         'git merge origin/main 2>&1 | tail -5' 'git pull --rebase' \
+         "gh pr create --body-file - <<EOF
+body
+EOF" \
+         "git -C $_CWD_WT status" "git -C $_CWD_WT commit -m m" \
+         "./scripts/plan.sh done t001 --result-file - <<'X'
+cd \$TARGET_DIR && git checkout -b x
+X"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=worktree: $c" "$EXIT" "$STDOUT"
+done
 echo "--- Test 39d: 境界に - . _ / を含めない (パスの部品・git-lfs・説明文のヒアドキュメントは誤爆させない) ---"
 for c in 'cd $TARGET_DIR && cd .claude/worktrees/m/t001-git-foo && git commit -m m' \
          'ls ../git-tools && git commit -m m' 'git-lfs pull && git commit -m m' \

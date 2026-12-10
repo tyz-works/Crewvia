@@ -1748,6 +1748,103 @@ for c in 'git fetch' 'git fetch origin main' 'git status'; do
   _assert_not_blocked "cwd=T (#477 読み取り・fetch は OK): $c" "$EXIT" "$STDOUT"
 done
 
+echo ""
+echo "--- Test 53 (#478 #479 #489 / §17.24): alias の値・代入した変数・escape・未知のサブコマンド・subtree ---"
+# cwd=W / W/scripts の穴 (#478 #479): 結び付けの語・主 checkout へ戻る語を alias・変数・escape・置換で隠す形
+_t53_cat() { printf "\$(cat <<'EOF'\n%s\nEOF\n)" "$1"; }
+_t53_deny_wt=(
+  'X=--separate-git-dir; git init $X=R/.git n'
+  'X=--sep; Y=arate-git-dir; git init ${X}${Y}=R/.git n'
+  'export X=--separate-git-dir; env git init $X=R/.git n'
+  "git -c 'alias.i=init --separate-git-dir=R/.git' i n"
+  "git -c alias.i='init --sep=R/.git' i n"
+  "git -c alias.x=\"$(_t53_cat 'init --separate-git-dir=R/.git')\" x n"
+  "git -c \"alias.x=$(_t53_cat 'init --separate-git-dir=R/.git')\" x n"
+  "git config alias.zz 'init --separate-git-dir=R/.git' && git zz n"
+  "git config alias.zz '!git init --separate-git-dir=R/.git n'"
+  "gh alias set zz '!git init --separate-git-dir=R/.git n' && gh zz"
+  "gh alias set --shell zz 'git init --separate-git-dir=R/.git n'"
+  "gh alias set zz '!cd ../../../.. && git checkout -b y'"
+  'env git init $'"'"'\x2d-separate-git-dir=R/.git'"'"' n'
+  'git init $'"'"'\055-separate-git-dir=R/.git'"'"' n'
+  'git init $'"'"'--separate-git-dir=R/.git'"'"' n'
+  'git -C ../../../.. $'"'"'\x63heckout'"'"' -b y'
+  'git -C ../../../.. -c alias.x=checkout x -b y'
+  'git -C ../../../.. -c alias.x="checkout -b" x y'
+  'git -c alias.x=checkout -C ../../../.. x -b y'
+  'git -c alias.x=y -c alias.y=checkout -C ../../../.. x -b z'
+  'git config alias.x checkout && git -C ../../../.. x -b y'
+  'git -C ../../../.. "$(git log -1 --format=%s)" -b y'
+  'git -C ../../../.. $SUB -b y'
+  'cd ../../../.. && git "$(git log -1 --format=%s)" -b y'
+  'git -C ../../../.. subtree pull --prefix=a o m'
+  'git -C ../../../.. subtree merge o'
+  'git -C ../../../.. -c alias.x="!git checkout -b q" x'
+)
+for c in "${_t53_deny_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#478 #479): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# cwd=T の穴 (#489): 設定済みの alias・未知のサブコマンド・subtree
+_t53_deny_t=(
+  'git config alias.up pull && git up'
+  'git -c alias.up=pull up'
+  'git -c alias.up="pull --rebase" up'
+  'git -c alias.co=checkout co -b x'
+  'git up'
+  'git co -b x'
+  'git foo'
+  'git subtree pull --prefix=a o m'
+  'git subtree merge o'
+  'git subtree add --prefix=a o m'
+  'git subtree split --prefix=a --rejoin'
+  'env git subtree pull --prefix=a o m'
+  'git "$(git log -1 --format=%s)" -b y'
+  'git -c alias.x="!git checkout -b q" x'
+)
+for c in "${_t53_deny_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#489): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 誤爆の側: 日常の形は OK のまま
+_t53_ok_wt=(
+  'git -c user.name=x commit -m y'
+  'git -c core.editor=true commit'
+  "git -c alias.lg='log --oneline' lg"
+  'git -c alias.st=status st'
+  'git -c alias.co=checkout co -b x'
+  'git config alias.lg "log --oneline" && git lg'
+  'git init "$DIR"'
+  'git clone "$URL" "$DEST"'
+  'X=feat; git checkout -b $X'
+  'git "$(git log -1 --format=%s)" -b y'
+  'git subtree pull --prefix=a o m'
+  'git foo'
+  "git commit -m $(_t53_cat 'msg')"
+  'gh alias set co "pr checkout"'
+  'gh alias set lg "!git log --oneline"'
+)
+for c in "${_t53_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#478 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+_t53_ok_t=(
+  'git status' 'git log' 'git fetch' 'git rev-parse HEAD' 'git worktree list' 'git branch --list' 'git diff'
+  'git -c alias.lg="log --oneline" lg' 'git -c alias.st=status st' 'git --version' 'git'
+  'git config alias.lg "log --oneline" && git lg'
+  "cd $_CWD_WT && git status" "cd $_CWD_WT && git up" "cd $_CWD_WT && git subtree pull --prefix=a o m"
+)
+for c in "${_t53_ok_t[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T (#489 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

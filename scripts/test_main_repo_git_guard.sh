@@ -874,26 +874,53 @@ done
 echo "--- Test 46 (#472 P3-d / §17.22): cwd=主 checkout で cd の行き先を消す/cd が失敗しうる区切りの後の破壊的 git → deny ---"
 _T46_REL=".claude/worktrees/${_CWD_WT#$FAKE_TARGET/.claude/worktrees/}"
 _T46_W="$_CWD_WT"
-for c in "git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b y" \
-         "rm -r $_T46_W; cd $_T46_W; git checkout -b y" \
-         "mv $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m" \
-         "git worktree move $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m" \
-         "cd $_T46_W; git commit -m m" \
-         "cd $_T46_W || true; git commit -m m" \
-         "pushd $_T46_W; git commit -m m" \
-         "cd $_T46_W
-git commit -m m" \
-         "cd $_T46_W & git commit -m m" \
-         "cd /nonexistent-t46; git checkout -b y"; do
+mkdir -p "$FAKE_TARGET/scripts"  # cwd=T/scripts を skip させない (#474 差し戻し 1 の 3a)
+# 消し方の変種の再帰削除は --recursive で書く (classify_sh.sh は文字列の中の `rm -r $VAR` も BLOCK する。hook は実行しない)
+_t46=("git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b y"
+      "rm --recursive $_T46_W; cd $_T46_W; git checkout -b y"
+      "mv $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m"
+      "git worktree move $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m"
+      "cd $_T46_W; git commit -m m"
+      "cd $_T46_W || true; git commit -m m"
+      "pushd $_T46_W; git commit -m m"
+      "cd $_T46_W
+git commit -m m"
+      "cd $_T46_W & git commit -m m"
+      "cd /nonexistent-t46; git checkout -b y"
+      "test -d $_T46_W || cd $_T46_W && git commit -m m"
+      "test -d /nonexistent-t46 || cd $_T46_W && git checkout -b y"
+      "echo x | cd $_T46_W && git commit -m m"
+      "cd $_T46_W && git commit -m m || git reset --hard"
+      # #474 差し戻し 1 の 2: 引用・バックスラッシュ付きの cd / pushd (評価器が cd と認めるのと同じ語で区切りを見る)
+      "rm --recursive $_T46_W; \"cd\" $_T46_W; git checkout -b y"
+      "git worktree remove --force $_T46_W; 'cd' $_T46_W; git checkout -b y"
+      "\"cd\" /nonexistent-t46; git checkout -b y"
+      "\"cd\" $_T46_W || true; git commit -m m"
+      "c\\d /nonexistent-t46; git commit -m m"
+      "\"pushd\" $_T46_W; git commit -m m"
+      "'pushd' /nonexistent-t46; git checkout -b y"
+      "\\pushd /nonexistent-t46; git commit -m m"
+      "builtin cd /nonexistent-t46; git commit -m m"
+      "command \"cd\" $_T46_W; git commit -m m"
+      "\"cd\" $_T46_W & git commit -m m"
+      "echo x | 'cd' $_T46_W && git commit -m m")
+for c in "${_t46[@]}"; do
   for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
-    [ -d "$d" ] || continue
     STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
-    _assert_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
   done
+done
+# 相対パスの原形 (所見の原文。cwd=T でだけ W を指す) と、その引用の変種
+for c in "git worktree remove --force $_T46_REL; cd $_T46_REL; git checkout -b y" \
+         "git worktree remove --force $_T46_REL; \"cd\" $_T46_REL; git checkout -b y" \
+         "rm --recursive $_T46_REL; c\\d $_T46_REL; git checkout -b y"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
 done
 # 誤爆しない側: && だけで worktree に入る形・読み取りだけの git・cwd が W / W/scripts・cwd 無し
 for c in "cd $_T46_W && git commit -m m" "cd $_T46_W && git checkout -b y" "git status; cd $_T46_W; git status" \
-         "git fetch origin; git log -1"; do
+         "git fetch origin; git log -1" "cd \"$_T46_W\" && git commit -m m" "\"cd\" $_T46_W && git commit -m m" \
+         "cd $_T46_REL && git commit -m m"; do
   STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
   _assert_not_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
 done

@@ -112,6 +112,7 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
 みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
 §17.22 (P3-d): 出発点 (.cwd) が主 checkout で、cd / pushd の後に主 checkout の外で動く破壊的 git があり、cd が確実に効くと言えない形 (`;` / 改行 / `||` / `|` / `&` の後ろ) なら DENY (cd の行き先が前の段で消えうる)。UNCERTAIN の文字列判定には流さない。
+cd かどうかと区切りは評価器と同じトークン列 (_tokenize の sep) で決める (`"cd"` / `c\\d` / `\\pushd` も cd。#474 差し戻し 1)。
 §17.20 (F-1): 「主 checkout の外 (= worktree の中)」は _is_linked_worktree_under の 1 か所で決める。その位置から上に
 たどって最初の .git が `gitdir: ` で始まるファイルで、`<anchor>/.claude/worktrees/` の下にあるときだけ外。パスの文字列
 (`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
@@ -356,7 +357,8 @@ UNCERTAIN_ = "UNCERTAIN"
 
 
 class _Parsed:
-    """tokens: ('seg', [words]) / ('push',) / ('pop',)。word = (text, resolved: bool)"""
+    """tokens: ('seg', [words], sep) / ('push',) / ('pop',)。word = (text, resolved: bool)。sep = segment の後ろの
+    区切り `&&` `||` `;` `|` `&` `\n` か None (末尾・`(` `)` で切れた)。§17.22 が「cd の後ろの区切り」をここで見る。"""
 
     def __init__(self):
         self.tokens = []
@@ -398,11 +400,11 @@ def _tokenize(command, known):
             words.append((buf, res))
         buf, res = None, True
 
-    def end_seg():
+    def end_seg(sep=None):
         nonlocal words
         end_word()
         if words:
-            parsed.tokens.append(('seg', words))
+            parsed.tokens.append(('seg', words, sep))
         words = []
 
     def add(text, ok=True):
@@ -416,7 +418,7 @@ def _tokenize(command, known):
         if ch in ' \t':
             end_word(); i += 1
         elif ch == '\n':
-            end_seg(); i += 1
+            end_seg('\n'); i += 1
             while pending_heredocs:  # ヒアドキュメントの本文は読み飛ばす
                 delim, strip_tabs = pending_heredocs.pop(0)
                 while i < n:
@@ -493,15 +495,19 @@ def _tokenize(command, known):
         elif ch == '#' and buf is None:
             j = command.find('\n', i)
             i = n if j < 0 else j
+        elif command.startswith('||', i):
+            end_seg('||'); i += 2
         elif ch in ';|':
-            end_seg(); i += 1
+            end_seg(ch); i += 1
         elif ch == '&':
             prev = command[i - 1] if i > 0 else ''
             nxt = command[i + 1] if i + 1 < n else ''
             if prev in '<>' or nxt == '>':
                 add('&'); i += 1  # `2>&1` / `&>file` はリダイレクト
+            elif nxt == '&':
+                end_seg('&&'); i += 2
             else:
-                end_seg(); i += 1
+                end_seg('&'); i += 1
         elif ch == '(':
             end_seg(); parsed.tokens.append(('push',)); i += 1
         elif ch == ')':
@@ -1076,17 +1082,25 @@ def _is_plain(command, known):
     return _cd_surely_effective(segs)
 
 
-def _cd_may_fail_before_git(command, known):
-    """§17.22: cd が失敗しても後ろの git が動きうる形か。素直な形なら _cd_surely_effective の否定。素直でない形は
-    `&&` だけでつないだものを除き (区切りを引用の外で見る) 「動きうる」とみなす。"""
-    segs = _plain_segments(command, known)
-    if segs and all(_plain_segment(w, h, known) for w, h, _ in segs):
-        return not _cd_surely_effective(segs)
-    masked = mask_quotes(command)
-    m = re.search(r'\b(?:cd|pushd|popd)\b', masked)
-    if not m:
+def _cd_may_fail_before_git(tokens, g, cd_idxs):
+    """§17.22: tokens[g] の git の前の cd / pushd / popd (cd_idxs = 評価器が head を cd と認めた segment の位置) が
+    失敗しても、その git が出発点のまま動きうるか。区切りは評価器が cd と認めたのと同じトークン列 (_tokenize の sep) で
+    決める (引用・エスケープを別の読み方で探さない。#474 差し戻し 1 の 2)。_cd_surely_effective と同じ規則:
+    (1) git より前のどこかに `||` があれば動きうる (`a || cd W && git …` は a が成功すると cd を飛ばす)。
+    (2) 最初の cd から git の直前までの segment の区切りは `&&` だけ (`;` / 改行 / `|` / `&` / `(` `)` で切れた
+    segment の後ろの git は cd が失敗しても動く)。(3) cd がパイプのどちら側にもない (サブシェルで動き元のシェルに効かない)。"""
+    cds = [i for i in cd_idxs if i < g]
+    if not cds:
         return False
-    return bool(re.search(r'[;\n|]|(?<!&)&(?!&)', masked[m.end():]))
+    segs_before = [(i, t) for i, t in enumerate(tokens[:g]) if t[0] == 'seg']
+    if any(t[2] == '||' for _i, t in segs_before):
+        return True
+    if any(t[2] != '&&' for i, t in segs_before if i >= cds[0]):
+        return True
+    for i in cds:
+        if tokens[i][2] == '|' or (i > 0 and tokens[i - 1][0] == 'seg' and tokens[i - 1][2] == '|'):
+            return True
+    return False
 
 
 def _cd_surely_effective(segs):
@@ -1144,7 +1158,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
     start_main = cur is not None and _in_main_checkout(cur, anchors)
     cd_seen = False
     cd_risk = False
-    for tok in parsed.tokens:
+    cd_idxs = []
+    for idx, tok in enumerate(parsed.tokens):
         if tok[0] == 'push':
             stack.append(cur); continue
         if tok[0] == 'pop':
@@ -1178,6 +1193,7 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             uncertain = True  # 包みの中の結び付けは行き先を追えない (どこで動いても主 checkout の git dir を指しうる)
         if head in ('cd', 'pushd', 'popd'):
             cd_seen = True
+            cd_idxs.append(idx)
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -1212,14 +1228,15 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 continue
             if in_main:
                 return DENY_
-            if cd_seen:
+            if cd_seen and _cd_may_fail_before_git(parsed.tokens, idx, cd_idxs):
                 cd_risk = True
             if unknown:
                 uncertain = True
     # §17.22 (P3-d): 出発点が主 checkout のとき、cd の後の破壊的な git が「cd が確実に効く」と構造で言えない形
-    # (`;` / 改行 / `||` / `|` / `&` の後ろ・素直でない形) なら、cd の行き先が前の段で消えうる (git worktree remove・rm -r・
-    # mv …) ので git が出発点のまま動きうる。UNCERTAIN (文字列判定の「参照が無いので OK」) に任せず DENY。
-    if start_main and cd_risk and _cd_may_fail_before_git(command, known):
+    # (`;` / 改行 / `||` / `|` / `&` / `(` `)` の後ろ。_cd_may_fail_before_git) なら、cd の行き先が前の段で消えうる
+    # (git worktree remove・rm -r・mv …) ので git が出発点のまま動きうる。UNCERTAIN (文字列判定の「参照が無いので OK」) に
+    # 任せず DENY。cd かどうか・区切りは上の評価と同じトークン列で決める (引用の cd / c\\d / \\pushd も同じ cd)。
+    if start_main and cd_risk:
         return DENY_
     if uncertain:
         return UNCERTAIN_

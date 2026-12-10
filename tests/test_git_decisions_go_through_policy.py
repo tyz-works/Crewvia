@@ -77,6 +77,7 @@ ALLOWED: dict[tuple[str, str], tuple[int, str]] = {
                                               "ための worktree の除外 ×1。target の worktree_root も Resolver が既定値に固定 = §17.2・§17.6 / PR-3)"),
     ("hooks/lib_main_repo_git_guard.py", "has_main_repo_reference"): (1, R_HOOK_ROOT + " (git ガードの除外)"),
     ("hooks/lib_main_repo_git_guard.py", "_is_linked_worktree_under"): (1, R_HOOK_ROOT + " (git ガードの除外。cwd 判定 §17.17 / worktree の root の判定 §17.20)"),
+    ("hooks/lib_main_repo_git_guard.py", "_known_dotgits"): (1, R_HOOK_ROOT + " (git ガードの .git の列挙。§17.23 A。worktree の root の判定は _is_linked_worktree_under の 1 か所)"),
     ("hooks/lib_research_guard.py", "own_worktree_file"): (1, R_HOOK_ROOT + " (research の Bash が信頼する plan.sh / .crewvia-env = "
                                                             "自分の worktree の scripts/plan.sh と .crewvia-env。hooks/ は scripts/ を "
                                                             "import しない — hook の fixture は hooks/ だけを写す。t007 / t009)"),

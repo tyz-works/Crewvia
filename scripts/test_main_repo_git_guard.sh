@@ -1428,6 +1428,104 @@ done
 rm -f "$_CWD_WT/.crewvia-env"
 
 
+echo "--- Test 49 (20261210-git-guard-from-worktree t001 / §17.23): anchor の下の .git を壊す形・worktree 出発で主 checkout へ戻る形 ---"
+# fixture は本物の linked worktree (_CWD_WT = T/.claude/worktrees/test-mission/t001-slug)。hook は何も実行しない
+# (実地の確認は fixture の中だけ・破壊的 git は rev-parse に置き換えて場所を見る)。
+_T49_S="$TMPDIR_TEST/t49-s"
+mkdir -p "$_T49_S"
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t49_wt=("$_CWD_WT" "$_CWD_WT/scripts")
+_t49_all=("$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" "$FAKE_TARGET/scripts")
+_T49_BIND="git init --separate-git-dir=$FAKE_TARGET/.git $_T49_S/nn"
+
+# A. anchor の下の .git を消す・動かす・上書きする・作り直す。出発点は問わない (T / W / scripts)
+_t49_a_abs=(
+  "rm $_CWD_WT/.git && cd $_CWD_WT && git checkout -b y"
+  "mv $_CWD_WT/.git $_CWD_WT/g && cd $_CWD_WT && git checkout -b y"
+  "git worktree remove --force $_CWD_WT && mkdir -p $_CWD_WT && cd $_CWD_WT && git checkout -b y"
+  "rm $_CWD_WT/.git && git -C $_CWD_WT checkout -b y"
+  "rm $FAKE_TARGET/.git/index.lock"
+  "mv $_CWD_WT $_T49_S/w2"
+  "echo x > $_CWD_WT/.git"
+  "mv $_CWD_WT/.git $_T49_S/g"
+  "cp $_T49_S/g $_CWD_WT/.git"
+  "ln -sf $_T49_S/g $_CWD_WT/.git"
+  "find $_CWD_WT -name .git -delete"
+  "bash -c 'rm $_CWD_WT/.git'"
+)
+for c in "${_t49_a_abs[@]}"; do
+  for d in "${_t49_all[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# W の日常の cwd から cd 無しで起きる形
+_t49_a_rel=("rm .git; git checkout -b y" "rm .git && git checkout -b y" "rm -f -- .git" "rm .g*" "rm .*" "mv .git $_T49_S/g"
+            "cp $_T49_S/g .git" "ln -sf $_T49_S/g .git" "echo x > .git" "echo x >.git" "truncate -s0 .git"
+            "find . -name .git -delete" "find . -type f -delete" 'rm "$X/.git"' "rm -r .")
+for c in "${_t49_a_rel[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W: $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd "rm ../.git" "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=W/scripts: rm ../.git" "$EXIT" "$STDOUT"
+# .git で始まる別名は誤爆させない
+for c in "rm .gitignore" "rm -f .github/x" "cp a .git-blame-ignore-revs" "echo x > .gitignore" "mv .gitignore .gitignore2" \
+         'find . -name "*.pyc" -delete' "rm -f scripts/a.txt" "mkdir -p scripts/new" "echo hi > scripts/out.txt && git add -A"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=W (別名・日常): $c" "$EXIT" "$STDOUT"
+done
+
+# B. cwd=W / W/scripts から相対で主 checkout へ戻る置換・包み
+_t49_b_h=$'git commit -m "$(cat <<\'XX\'\nmsg\nXX\ncd ../../../.. && git checkout -b y\nXX\n)"'
+_t49_b=("$_t49_b_h" 'echo $(cd ../../../.. && git checkout -b y)' 'X=$(git -C ../../../.. checkout -b y)'
+        'echo `cd ../../../.. && git checkout -b y`' 'env git -C ../../../.. checkout -b y' 'env git -C $UNKNOWN checkout -b y'
+        'echo $(echo $(cd ../../../.. && git checkout -b y))' 'env GIT_DIR=../../../../.git git checkout -b y'
+        'bash -c "cd ../../../.. && git checkout -b y"' 'eval "cd ../../../.. && git checkout -b y"')
+for c in "${_t49_b[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W: $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd 'echo $(cd ../../../../.. && git checkout -b y)' "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=W/scripts: echo \$(cd ../../../../.. && git checkout -b y)" "$EXIT" "$STDOUT"
+
+# C. 説明文の受け手の出力をシェルが実行する
+_t49_c=("echo \"$_T49_BIND\" | sh" "printf \"$_T49_BIND\" | bash" "echo \"$_T49_BIND\" > $_T49_S/f && sh $_T49_S/f"
+        "tee $_T49_S/f <<<\"$_T49_BIND\" && bash $_T49_S/f" "sed -n '1e $_T49_BIND' $_T49_S/f"
+        "awk 'BEGIN{system(\"$_T49_BIND\")}'" "echo \$($_T49_BIND)" 'echo "git checkout -b y" | sh'
+        $'bash <<\'E\'\n'"$_T49_BIND"$'\nE')
+for c in "${_t49_c[@]}"; do
+  for d in "${_t49_wt[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
+# 誤爆の側: Worker の日常は OK のまま
+_t49_ok_h=$'git commit -m "$(cat <<\'EOF\'\nmsg with git checkout and rm .git\nEOF\n)"'
+_t49_ok_bs=$'git commit -m "$(cat <<\'EOF\'\nmsg with \\ backslash\nEOF\n)"'
+_t49_ok_plan=$'scripts/plan.sh done t001 --result-file - <<\'EOF\'\ngit checkout rm .git の語\nEOF'
+_t49_ok=('git status' 'git log --oneline -3' 'git diff' 'git add -A && git commit -m x' "$_t49_ok_h" "$_t49_ok_bs" "$_t49_ok_plan"
+         'git push origin HEAD' 'git fetch origin main && git merge origin/main' 'git checkout -b y' 'env git commit -m x'
+         'echo "git checkout -b x"' 'echo $(git rev-parse HEAD)' 'git log $(git rev-parse HEAD~1)..HEAD'
+         "git worktree add --detach $_T49_S/s2 && cd $_T49_S/s2 && git log" 'bash scripts/a.txt && git commit -m x')
+for c in "${_t49_ok[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=W (日常): ${c%%$'\n'*}" "$EXIT" "$STDOUT"
+done
+for c in 'cd scripts && git status' 'cd .. && git status' 'cd .. && git commit -m x'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=W/scripts (日常): $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd 'cd scripts && git status' "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=W (日常): cd scripts && git status" "$EXIT" "$STDOUT"
+STDOUT=$(_run_cwd "cd $_CWD_WT && source .crewvia-env && git add -A && git commit -m x && git push" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=T: cd W && source .crewvia-env && git add -A && git commit && git push" "$EXIT" "$STDOUT"
+[ ! -e "$_T49_S/nn" ] && [ -f "$_CWD_WT/.git" ] && [ -f "$FAKE_TARGET/.git/HEAD" ] && pass "Test 49 の fixture は変わっていない (hook は何も実行しない)" \
+  || fail "Test 49 の fixture が変わった"
+rm -f "$_CWD_WT/.crewvia-env"
+
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

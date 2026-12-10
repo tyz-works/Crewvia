@@ -133,6 +133,12 @@ git dir の init・--git-dir=<主 checkout の git dir> と init / worktree / co
 §17.21.3 (#472 P2): その検査は mask_quotes 後の文字列に加え、引用符・バックスラッシュを剥がした文字列 (strip_quote_chars) にも
 当てる (`env git init "--separate-git-dir=x" .` / `nice git config "core.worktree" /x` を DENY)。結び付けの語の検査だけで、
 他の規則の引用の扱いは変えない。評価器が OK を出せる形 (git commit -m "… --separate-git-dir …") は評価器の答えのまま。
+§17.21.4 (20261210-git-guard-string-judgement-fixes): 文字列判定・heredoc・source の読み方をシェルに揃える。(1) $(cat <<'D' … D) の本文は
+最初の区切り語の行で終わり、その行の後が空白と ) だけでなければ安全な置換でない (_RULE_SAFE_SUBST_RE)。(2) 規則の門の source .crewvia-env は
+先頭から source までに git / gh / plan.sh の段が 1 つでもあれば断る (cd では戻さない)。(3) 評価器が UNCERTAIN のとき、先頭が git の init / clone /
+config の segment も sub の後ろの引用付きの語を見る。(4) 包みの option の値 (env -u cat 等) は命令でない (_WRAPPER_OPTS・読めない option は
+説明文の受け手とみなさない)。(5) $'…' / $"…" の $ も剥がす。(6) 「バックスラッシュ + 改行」を取り除いた形と元の形の両方を判定し、どちらかが DENY なら DENY。
+(7) gh は説明文の受け手にしない (gh alias set --shell / '!…' で文字列を実行できる)。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -243,16 +249,116 @@ def mask_quotes(command: str) -> str:
 
 
 def strip_quote_chars(command: str) -> str:
-    """引用符 (' \") とバックスラッシュを取り除く (中身は残す)。シェルが語をつなぎ直した後の形に近づける。"""
-    return re.sub(r'[\'"\\]', '', command)
+    """引用符 (' \") とバックスラッシュを取り除く (中身は残す)。シェルが語をつなぎ直した後の形に近づける。
+
+    §17.21.4-5 (t001 20261210-git-guard-string-judgement-fixes): `$'…'` (ANSI-C) と `$"…"` の `$` も引用の一部として剥がす
+    (`env git init $'--separate-git-dir=x' .` の語が `$--separate-git-dir=x` になって見えなくなるのを防ぐ)。
+    escape で語を作る形 ($'\\x67it') は直さない (§17.21.4-5 に書いてある)。"""
+    return re.sub(r'[\'"\\]', '', re.sub(r'\$(?=[\'"])', '', command))
+
+
+def join_line_continuations(command: str) -> str:
+    """§17.21.4-6: 「バックスラッシュ + 改行」を取り除いた形を返す (シングルクォートの中は文字のまま)。
+    コメントの中・引用された区切り語のヒアドキュメントの本文ではシェルは取り除かないが、この関数はそこを区別しない。
+    だから decide はこの形だけで判定せず、元の形と両方を (評価器と文字列判定の両方で) 判定して DENY の側を取る
+    (改行で segment に割れて `env git init \\<改行> --separate-git-dir=x` の語が見えなくなるのを防ぐ)。
+    エスケープされたバックスラッシュ (2 連続) の直後の改行は継続ではない。"""
+    if '\\\n' not in command:
+        return command
+    out = []
+    i, n = 0, len(command)
+    in_single = False
+    while i < n:
+        ch = command[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+        elif ch == '\\':
+            if command[i + 1:i + 2] == '\n':
+                i += 2
+            else:
+                out.append(command[i:i + 2])
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
 
 
 # 語を実行せず文字として扱うだけの先頭の語 (echo "… --separate-git-dir=x" 等)。包みとみなさない
 _TEXT_ONLY_HEADS = frozenset({'echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ugrep', 'less', 'man', 'head',
                               'tail', 'wc', 'sed', 'awk', 'diff', 'test', '[', '[[', 'tee', 'type', 'which', 'file'})
+# gh は足さない (§17.21.4-7): `gh alias set --shell NAME '…'` / `gh alias set NAME '!…'` で引数の文字列をシェルで実行できる
 
 
 _WRAPPER_WORDS = frozenset({'env', 'nice', 'command', 'builtin', 'exec', 'time', 'timeout', 'nohup', 'sudo', 'xargs', 'ionice'})
+
+# §17.21.4-4: 包みごとの (値を取る短い option, 値を取る長い option, 値を取らない option)。値は命令ではない
+# (`env -u cat git …` の cat)。ここに無い option は読めない = 説明文の受け手とみなさない = 結び付けの語の検査をする
+# (DENY の側)。_WRAPPER_WORDS の全ての包みに行がある (scripts/test_main_repo_git_guard.sh の Test 48 が確かめる)。
+# 短い option の値は `-uNAME` のように付けて書ける (付いていれば次の語は値でない)。長い option は `--opt=値` か `--opt 値`。
+_WRAPPER_OPTS = {
+    'env': (frozenset({'-u', '-C', '-S'}), frozenset({'--unset', '--chdir', '--split-string'}),
+            frozenset({'-i', '-0', '-v', '--ignore-environment', '--null', '--debug'})),
+    'nice': (frozenset({'-n'}), frozenset({'--adjustment'}), frozenset()),
+    'command': (frozenset(), frozenset(), frozenset({'-p', '-v', '-V', '--'})),
+    'builtin': (frozenset(), frozenset(), frozenset()),
+    'exec': (frozenset({'-a'}), frozenset(), frozenset({'-c', '-l'})),
+    'time': (frozenset({'-f', '-o'}), frozenset({'--format', '--output'}),
+             frozenset({'-p', '-v', '-a', '--portability', '--verbose', '--append'})),
+    'timeout': (frozenset({'-s', '-k'}), frozenset({'--signal', '--kill-after'}),
+                frozenset({'--foreground', '--preserve-status', '-v', '--verbose'})),
+    'nohup': (frozenset(), frozenset(), frozenset()),
+    'sudo': (frozenset({'-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-U', '-T'}),
+             frozenset({'--user', '--group', '--host', '--prompt', '--close-from', '--chdir', '--role', '--type',
+                        '--other-user', '--command-timeout'}),
+             frozenset({'-E', '-H', '-n', '-S', '-s', '-i', '-b', '-A', '-B', '-e', '-K', '-k', '-l', '-V', '-v', '-P', '--'})),
+    'xargs': (frozenset({'-I', '-n', '-L', '-s', '-P', '-E', '-d', '-a'}),
+              frozenset({'--max-args', '--max-lines', '--max-chars', '--max-procs', '--replace', '--eof', '--delimiter',
+                         '--arg-file'}),
+              frozenset({'-0', '-r', '-t', '-p', '-x', '--null', '--no-run-if-empty', '--verbose', '--interactive',
+                         '--exit', '--open-tty'})),
+    'ionice': (frozenset({'-c', '-n', '-p', '-P', '-u'}), frozenset({'--class', '--classdata', '--pid', '--pgid', '--uid'}),
+               frozenset({'-t', '--ignore'})),
+}
+
+
+def _wrapper_real_head(pre):
+    """§17.21.4-4: pre (git の前の、代入でない語) から、包みの option とその値を読み飛ばした「本物の命令」の語を返す。
+    包みだけで終わる (本物の命令が git そのもの) か、読めない option があれば None (= 説明文の受け手とみなさない)。"""
+    wrapper = None
+    i = 0
+    while i < len(pre):
+        w = pre[i]
+        if w in _WRAPPER_WORDS:
+            wrapper = w
+            i += 1
+            continue
+        if wrapper is not None and w.startswith('-') and w != '-':
+            short_v, long_v, flags = _WRAPPER_OPTS[wrapper]
+            if w in short_v or w in long_v:
+                i += 2  # 値は次の語 (`env -u cat git …` の cat は命令でない)
+            elif w in flags or (w.startswith('--') and w.split('=', 1)[0] in long_v) \
+                    or (not w.startswith('--') and w[:2] in short_v and len(w) > 2):
+                i += 1  # 値を付けて書いた形 (`-uNAME` `--unset=NAME`)・値を取らない option
+            else:
+                return None  # 読めない包みの option
+            continue
+        if wrapper == 'timeout' and re.fullmatch(r'[0-9.]+[smhd]?', w):
+            i += 1  # timeout の最初の位置引数は時間 (`timeout 5 …`)
+            wrapper = None
+            continue
+        if w.isdigit() or w == '-':
+            i += 1
+            continue
+        return w
+    return None
 
 
 def string_binds_git_dir_unquoted(command: str) -> bool:
@@ -270,7 +376,7 @@ def string_binds_git_dir_unquoted(command: str) -> bool:
             continue
         pre = [w for w in words[:gi] if not _ASSIGN_RE.match(w)]
         if pre:
-            real = next((w for w in pre if w not in _WRAPPER_WORDS and not w.startswith('-') and not w.isdigit()), None)
+            real = _wrapper_real_head(pre)  # §17.21.4-4: 包みの option の値 (`env -u cat git …`) は命令でない
             if real in _TEXT_ONLY_HEADS:
                 continue  # echo "…" 等: git の語は文字として出るだけ (誤爆させない)
             if string_binds_git_dir(seg):
@@ -282,6 +388,12 @@ def string_binds_git_dir_unquoted(command: str) -> bool:
             key = w.split('=', 1)[0]
             if len(key) >= 4 and key.startswith('--') and _SEPARATE_GIT_DIR.startswith(key):
                 return True
+        # §17.21.4-3 (t001 20261210-git-guard-string-judgement-fixes): この関数は評価器が OK を言わなかったとき (UNCERTAIN) だけ
+        # 呼ばれる (_decide_by_string)。評価器が決められなかった (置換があって早く UNCERTAIN を返した) とき、先頭が git の
+        # segment の init / clone / config も sub の後ろの語を含めて結び付けの語を見る (`git init "--separate-git-dir=x" n; echo $(git log)`)。
+        # sub が他 (commit・log …) のときは引数の値なので見ない。評価器が OK を出した形はここへ来ない (答えは変わらない)。
+        if any(w in ('init', 'clone', 'config') for w in words[gi + 1:]) and string_binds_git_dir(seg):
+            return True
     return False
 
 
@@ -963,7 +1075,7 @@ _PLAIN_GIT_SUBST_BODY = r'git (?:rev-parse|describe|merge-base|rev-list)(?: +[A-
 _RULE_SAFE_SUBST_RE = re.compile(
     r'\$\(' + _PLAIN_GIT_SUBST_BODY + r'\)|`' + _PLAIN_GIT_SUBST_BODY + '`'
     r'|\$\(cat[ \t]+<<(?P<dash>-?)[ \t]*(?P<q>[\'"])(?P<delim>[A-Za-z0-9_]+)(?P=q)[ \t]*\n'
-    r'(?:.*?\n)??(?(dash)\t*)(?P=delim)\n[ \t\n]*\)', re.S)
+    r'(?:(?!(?(dash)\t*)(?P=delim)\n)[^\n]*\n)*(?(dash)\t*)(?P=delim)\n[ \t\n]*\)')
 
 
 def _plain_bare_word(text, known):
@@ -1307,7 +1419,8 @@ def _rule_chain_ok(parsed, anchors, cwd):
       $ ` \\ が無い。リダイレクトは `N>&M` と `>/dev/null` だけ (ファイルに書かない)。サブシェル `( )` を置かない。
     - 各段の先頭 (前置きの代入は名前が _RULE_BAD_ASSIGN_RE でないものだけ。値は問わない) は次のどれか:
       cd (-P/-L と決まった行き先 1 つ。`-` 不可) / export (引数は全部 NAME か NAME=値) / 代入だけ /
-      source・. の `.crewvia-env` (cd の直後 = 間に代入・export・読み取りコマンドしか無く、その位置が主 checkout で
+      source・. の `.crewvia-env` (cd の直後 = 間に代入・export・読み取りコマンドしか無く、**先頭から source までに
+      git / gh / plan.sh の段が 1 つも無く** (cd では戻さない。git がファイルを書き換えうる)、その位置が主 checkout で
       なく、ファイルが plan.sh pull の書く export の行だけ) / git (`git` か絶対パス。サブコマンドより前は -C <決まった語>
       と _PLAIN_GIT_FLAGS だけ、サブコマンドは決まった英小文字の語。引数は問わない) / gh / 読み取りコマンド
       (_PLAIN_READONLY) / plan.sh。それ以外 (包み・bash -c・eval・pushd・awk …) は断る。
@@ -1321,6 +1434,7 @@ def _rule_chain_ok(parsed, anchors, cwd):
         return False
     cur = os.path.realpath(cwd)
     after_cd = False
+    file_writer_seen = False  # §17.22 (t001 20261210): ファイルを書き換えうる段 (git / gh / plan.sh) を通った (cd では戻さない)
     segs = []
     for tok in parsed.tokens:
         if tok[0] != 'seg':
@@ -1351,7 +1465,7 @@ def _rule_chain_ok(parsed, anchors, cwd):
                 return False
         elif head in ('source', '.'):
             if k or args != [(_CREWVIA_ENV_NAME, True)] or not after_cd or _in_main_checkout(cur, anchors) \
-                    or not _crewvia_env_only_exports(cur):
+                    or file_writer_seen or not _crewvia_env_only_exports(cur):
                 return False
         elif head == 'git' or _PLAIN_GIT_HEAD_RE.fullmatch(head):
             j = 0
@@ -1366,9 +1480,11 @@ def _rule_chain_ok(parsed, anchors, cwd):
             if j >= len(args) or not args[j][1] or not _PLAIN_SUBCOMMAND_RE.fullmatch(args[j][0]):
                 return False
             kind, after_cd = 'git', False
+            file_writer_seen = True
         elif head == 'gh' or (head.endswith('scripts/plan.sh')
                               and (head == 'scripts/plan.sh' or head.endswith('/scripts/plan.sh'))):
             kind, after_cd = 'git', False
+            file_writer_seen = True
         elif head not in _PLAIN_READONLY:
             return False
         segs.append(([(kind, False)], False, sep))
@@ -1445,6 +1561,18 @@ def _may_run_destructive_git(command, known):
 
 
 def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
+    # §17.21.4-6 (差し戻し 1 の 1・2): 「バックスラッシュ + 改行」を取り除くかはシェルの文脈で決まる (コメントの中・
+    # 引用された区切り語のヒアドキュメントの本文では取り除かない)。読み方を新しく作らず、結合した形と結合しない形の
+    # 両方を同じ判定 (_decide_one = 評価器 + 文字列判定) に通し、どちらかが DENY なら DENY (fail-closed)。
+    # 結合しない形の答えは継続を扱う前と同じなので、この合成で DENY → OK になる形は無い。
+    first = _decide_one(command, repo_abs, target_dir, cwd)
+    joined = join_line_continuations(command)
+    if first == "DENY" or joined == command:
+        return first
+    return _decide_one(joined, repo_abs, target_dir, cwd)
+
+
+def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
     # 1) 作業ディレクトリと cd / -C を追った判定 (§17.17)。DENY は確定。OK は「破壊的な git が全部
     #    解決でき、どれも主 checkout の外」のとき確定 (文字列判定の誤爆 P3-2 を消す)。
     anchors = [os.path.realpath(repo_abs)]

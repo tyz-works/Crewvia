@@ -1715,6 +1715,38 @@ for c in "${_t51_ok[@]}"; do
 done
 rm -f "$_CWD_WT/.crewvia-env"
 
+echo ""
+echo "--- Test 52 (#477 / §17.19): 主 checkout 出発の git pull は DENY・worktree 内の pull / 主 checkout の fetch は OK ---"
+_t52_deny=(
+  'git pull'
+  'git pull --rebase'
+  'git pull --rebase origin main'
+  'git pull --no-rebase origin main'
+  'git pull --ff-only'
+  'git pull origin main'
+  'git -C . pull'
+  'env git pull'
+  'git fetch origin main && git pull --ff-only'
+)
+for c in "${_t52_deny[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#477): $c" "$EXIT" "$STDOUT"
+  done
+done
+_t52_ok_wt=( 'git pull' 'git pull --rebase' 'git pull --rebase origin main' )
+for c in "${_t52_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#477 Worker の日常): $c" "$EXIT" "$STDOUT"
+  done
+done
+STDOUT=$(_run_cwd "cd $_CWD_WT && git pull --rebase" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=T から cd W && git pull (#477)" "$EXIT" "$STDOUT"
+for c in 'git fetch' 'git fetch origin main' 'git status'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T (#477 読み取り・fetch は OK): $c" "$EXIT" "$STDOUT"
+done
 
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then

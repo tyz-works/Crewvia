@@ -111,6 +111,7 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 §17.19 (t003): 素直な形でも OK にするのは、(1) cd が確実に効いた (`_cd_surely_effective`: 最後の git より前に || が無い・
 最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
 みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
+#477: 破壊的の集合に pull を含む (主 checkout の素の git pull も §17.22 で DENY。git fetch は含まない)。
 §17.22 (P3-d・#474 差し戻し 2 でユーザーが方式を決定): 出発点 (.cwd) が主 checkout で、コマンドに破壊的な git が
 ありうる (_may_run_destructive_git。包み・bash -c / eval・置換・引用の中も) のに評価器が OK を言い切れないなら、
 decide が最後に DENY (文字列判定の「参照が無いので OK」で上書きしない)。評価器の早い UNCERTAIN (GIT_* の前置き・置換の
@@ -171,7 +172,7 @@ import sys
 # (実測: `\bgit\s+branch\b` のように git 直後の空白必須にすると
 # `git -C ${CREWVIA_REPO_ROOT} branch -D x` を見逃していた)。
 DESTRUCTIVE_VERB_RE = re.compile(
-    r'\bgit\b[^|;&\n]*\b(?:checkout|switch|reset|merge|rebase|commit|clean|stash)\b'
+    r'\bgit\b[^|;&\n]*\b(?:checkout|switch|reset|merge|rebase|commit|clean|stash|pull)\b'
     r'|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*-D\b'
     r'|\bgit\b[^|;&\n]*\bworktree\b[^|;&\n]*\badd\b'
 )
@@ -474,7 +475,7 @@ def _has_command_substitution_outside_single_quotes(command: str) -> bool:
 # 素直かどうかに関わらず確定 (#468 と同じ)。だから答えは常に「#468 の答え」か「文字列判定の答え」のどちらか。
 # ---------------------------------------------------------------------------
 _DESTRUCTIVE_SUBCOMMANDS = frozenset(
-    {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash"})
+    {"checkout", "switch", "reset", "merge", "rebase", "commit", "clean", "stash", "pull"})
 _LEADING_SKIP_WORDS = frozenset(
     {"!", "{", "}", "then", "do", "else", "elif", "if", "while", "until", "time",
      "command", "builtin", "exec", "nohup"})

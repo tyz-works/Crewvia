@@ -931,6 +931,42 @@ for c in "cd $_T46_W; git commit -m m" "git worktree remove --force x; cd $_T46_
     _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
   done
 done
+echo "--- Test 47 (#474 差し戻し 2 / §17.22): 出発点が主 checkout の破壊的 git は評価器が OK を言い切れなければ deny (早い UNCERTAIN・包みも) ---"
+_t47=("git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b \"\$(git rev-parse --short HEAD)\""
+      "git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b \`git rev-parse --short HEAD\`"
+      "git worktree remove --force $_T46_W; cd $_T46_W; GIT_DIR=.git git checkout -b y"
+      "git checkout -b \"\$(git rev-parse --short HEAD)\""
+      "GIT_DIR=.git git checkout -b y"
+      "env git checkout -b y" "nice git commit -m m" "timeout 5 git reset --hard" "command git checkout -b y"
+      "exec git commit -m m" "bash -c 'git checkout -b y'" "sh -c 'git commit -m m'" "eval 'git checkout -b y'"
+      "eval \"git branch -D x\"" "cd $_T46_W && env git commit -m m" "cd $_T46_W && bash -c 'git commit -m m'"
+      "cd $_T46_W; env git commit -m m" "echo checkout -b y | xargs git" "git -c alias.co=checkout co -b y"
+      "G=git; \$G checkout -b y" "cd $_T46_W && (true) && git commit -m m")
+for c in "${_t47[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 誤爆しない側: && だけで worktree に入る形 (読み取りだけの git の置換を含む)・読み取りだけの git・説明文
+for c in "cd $_T46_W && git checkout -b \"\$(git rev-parse --short HEAD)\"" \
+         "cd $_T46_W && git checkout -b \`git rev-parse --short HEAD\`" \
+         "cd $_T46_W && git add . && git commit -m m && git push" "cd \"$_T46_W\" && git checkout -b y" \
+         "git status" "git log --grep=checkout -1" "git fetch origin && git log -1" "git status; git log -1; git diff" \
+         "git diff HEAD~1 -- x | head" "./scripts/plan.sh done t001 \"git checkout -b x\" --mission m" \
+         "echo \"git checkout\""; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 規則は出発点が主 checkout のときだけ: cwd=W / W/scripts の包み・置換は今までどおり (文字列判定の答え)
+for c in "env git commit -m m" "bash -c 'git commit -m m'" "git checkout -b \"\$(git rev-parse --short HEAD)\""; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
 
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_CWD_WT/scripts/.git" ] && [ ! -e /tmp/t40-out ]; then
   pass "Test 40 の fixture は変わっていない (hook は何も実行しない)"

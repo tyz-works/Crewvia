@@ -1628,6 +1628,93 @@ for c in "${_t50_deny[@]}"; do
 done
 rm -f "$_CWD_WT/.crewvia-env"
 
+echo "--- Test 51 (#480 #481 / §17.23.7): 問い合わせ経由の戻り・書いたファイルと cat 置換の実行・git の exec 系の値 ---"
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t51_up='../../../..'
+_t51_co='git checkout -b y'
+_t51_cat() { printf "\$(cat <<'EOF'\n%s\nEOF\n)" "$1"; }  # 引用された区切り語の cat ヒアドキュメントの置換
+_t51_deny=(
+  # #480-1 問い合わせの cd の後にもう 1 回 cd
+  'cd "$(git rev-parse --git-common-dir)" && cd .. && '"$_t51_co"
+  'cd "$(git rev-parse --git-common-dir)/.." && cd scripts && '"$_t51_co"
+  'pushd "$(git rev-parse --git-common-dir)" && cd .. && '"$_t51_co"
+  # #480-2 show-toplevel の置き換えの後の cd・後ろに path が続く形
+  'cd "$(git rev-parse --show-toplevel)" && cd '"$_t51_up"' && '"$_t51_co"
+  'cd "$(git rev-parse --show-toplevel)/'"$_t51_up"'" && '"$_t51_co"
+  'cd $(git rev-parse --show-toplevel)/'"$_t51_up"' && '"$_t51_co"
+  # #480-3 問い合わせを変数に入れてから cd / -C
+  'X=$(git rev-parse --git-common-dir) && cd "$X/.." && '"$_t51_co"
+  'X=$(git rev-parse --git-common-dir) && pushd $X && '"$_t51_co"
+  'X=$(git rev-parse --git-common-dir) && Y=$X && cd "${Y}/.." && '"$_t51_co"
+  'X=$(git rev-parse --git-common-dir) && git -C "$X/.." checkout -b y'
+  'X=$(git rev-parse --git-common-dir) && git --work-tree="$X/.." commit -m x'
+  # #481-4 同じコマンドで書いたファイルをシェルが読む
+  "cat > f <<'EOF'"$'\n'"cd $_t51_up && $_t51_co"$'\n'"EOF"$'\n'"cat f | bash"
+  "cat > f <<'EOF'"$'\n'"cd $_t51_up && $_t51_co"$'\n'"EOF"$'\n'"bash < f"
+  "cat > f <<'EOF'"$'\n'"cd $_t51_up && $_t51_co"$'\n'"EOF"$'\n'"sh <f"
+  "cat > f <<'EOF'"$'\n'"cd $_t51_up && $_t51_co"$'\n'"EOF"$'\n'"cat f | tee g | sh"
+  # #481-5 bash -c / eval / 命令の位置の cat 置換
+  'bash -c "'"$(_t51_cat "cd $_t51_up && $_t51_co")"'"'
+  'eval "'"$(_t51_cat "cd $_t51_up && $_t51_co")"'"'
+  'sh -c "'"$(_t51_cat "git -C $_t51_up checkout -b y")"'"'
+  "$(_t51_cat "git -C $_t51_up checkout -b y")"
+  # #481-6 git が引数をシェルで実行するサブコマンド (置換の形・引用の素の文字列の形)
+  'cd "$UNK" && git rebase --exec "'"$(_t51_cat "cd $_t51_up && $_t51_co")"'" HEAD~1'
+  'git rebase --exec "'"$(_t51_cat "cd $_t51_up && $_t51_co")"'" HEAD~1'
+  'git rebase --exec "cd '"$_t51_up"' && '"$_t51_co"'" HEAD~1'
+  'cd "$UNK" && git rebase -x "cd '"$_t51_up"' && '"$_t51_co"'" HEAD~1'
+  'git rebase --exec="git -C '"$_t51_up"' checkout -b y" HEAD~1'
+  'git rebase -x "git -C '"$_t51_up"' checkout -b y" HEAD~1'
+  'git bisect run sh -c "cd '"$_t51_up"' && '"$_t51_co"'"'
+  'git bisect run "cd '"$_t51_up"' && '"$_t51_co"'"'
+  'git submodule foreach "cd '"$_t51_up"' && '"$_t51_co"'"'
+  'git submodule foreach --recursive "git -C '"$_t51_up"' checkout -b y"'
+  'git filter-branch --tree-filter "cd '"$_t51_up"' && '"$_t51_co"'" HEAD'
+  'git filter-branch --env-filter="cd '"$_t51_up"' && '"$_t51_co"'" HEAD'
+  "git -c alias.x='!cd $_t51_up && $_t51_co' x"
+)
+for c in "${_t51_deny[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET}: ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の形は OK のまま (W の中で済む形・読み取りだけ・本文の語・#482 の形)
+_t51_ok=(
+  'cd "$(git rev-parse --show-toplevel)" && git add -A && git commit -m x'
+  'cd "$(git rev-parse --show-toplevel)/scripts" && git status'
+  'cd "$(git rev-parse --git-common-dir)/.." && git status'
+  'cd "$(git rev-parse --git-common-dir)" && cd .. && git status'
+  'X=$(git rev-parse --git-common-dir) && cd "$X/.." && git log -1'
+  'X=$(git rev-parse --git-common-dir) && git commit -m "$X"'
+  'cd "$(git rev-parse --git-common-dir)" && cd '"$_CWD_WT"' && git commit -m x'
+  'cd "$UNK" && git commit -m "'"$(_t51_cat 'msg')"'"'
+  'git commit -m "'"$(_t51_cat "msg 1) cd $_t51_up && $_t51_co")"'"'
+  'cd "$UNK" && git commit -m "'"$(_t51_cat "msg 1) cd $_t51_up && $_t51_co")"'"'
+  'git rebase --exec "make test" HEAD~3'
+  'git rebase -x "pytest -q" HEAD~2'
+  'git rebase --exec="make" HEAD~1'
+  'git rebase --exec "cd scripts && pytest" HEAD~1'
+  'cd "$UNK" && git rebase --exec "make test" HEAD~1'
+  'cd "$UNK" && git rebase --exec "'"$(_t51_cat 'make test')"'" HEAD~1'
+  'git bisect run make test'
+  'git submodule foreach "git status"'
+  'git filter-branch --tree-filter "rm -f secret.txt" HEAD'
+  'git -c alias.st="status -s" st'
+  "scripts/plan.sh done t --result-file - <<'EOF'"$'\n'"cd $_t51_up && $_t51_co"$'\nEOF'
+  "cat > f <<'EOF'"$'\n'"hello"$'\n'"EOF"$'\n'"cat f | bash"
+  'bash -c "git commit -m x"'
+  'bash -c "'"$(_t51_cat 'echo hi')"'"'
+  'eval "'"$(_t51_cat 'echo hi')"'"'
+)
+for c in "${_t51_ok[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#480 #481 の日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+rm -f "$_CWD_WT/.crewvia-env"
+
 
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then

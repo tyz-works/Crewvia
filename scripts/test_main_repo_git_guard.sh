@@ -1583,6 +1583,51 @@ _assert_not_blocked "cwd=W/scripts (差し戻し 1 の日常): X=.. ; cd \$X && 
   || fail "Test 49 の fixture が変わった"
 rm -f "$_CWD_WT/.crewvia-env"
 
+echo "--- Test 50 (#482 / §17.23.4): 規則の置換と読み取りだけの git の置換を「置換あり」「破壊的 git」に数えない ---"
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t50_h=$'git commit -m "$(cat <<\'EOF\'\nmsg\nEOF\n)"'
+_t50_ok=(
+  'cd "$UNK" && '"$_t50_h"
+  'cd "$WT" && source .crewvia-env && git add -A && '"$_t50_h"' && git push'
+  'cd "$X" && git commit -m "$(git log -1 --format=%s)"'
+  'cd "$X" && git commit -m "$(git rev-parse HEAD)"'
+  'rm -f "$TMPF" && echo $(git rev-parse HEAD)'
+  'rm -f "$TMPF" && echo "$(git log -1 --format=%s)"'
+  'rm -f "$TMPF" && echo `git describe --tags`'
+)
+for c in "${_t50_ok[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 同類でも DENY のまま: 置換が git の動く場所・動詞を決める / 出力が命令になる / 戻る・壊す形
+_t50_deny=(
+  'cd "$UNK" && git -C "$(git rev-parse --git-common-dir)/.." checkout -b y'
+  'cd "$UNK" && git commit -m "$(cd ../../../.. && git checkout -b y)"'
+  $'cd "$UNK" && git commit -m "$(cat <<EOF\nmsg\nEOF\n)"'
+  'rm -f "$TMPF" && git commit -m "$(git checkout -b y)"'
+  'rm -f "$TMPF" && eval $(git log -1 --format=%s)'
+  'rm -f "$TMPF" && git checkout -b y'
+  'cd "$UNK" && git -C ../../../.. commit -m "$(git log -1)"'
+  'cd "$UNK" && git --git-dir=../../../../.git commit -m "$(git log -1)"'
+  'cd "$UNK" && GIT_DIR=../../../../.git git commit -m "$(git log -1)"'
+  'cd ../../../.. && git commit -m "$(git log -1 --format=%s)"'
+  'X=../../../.. && cd $X && git commit -m "$(git log -1 --format=%s)"'
+  'cd ../../../.. && git commit -m "$(git rev-parse HEAD)"'
+  'rm -f "$TMPF" && echo $(git log --output=.git)'
+  'rm -f "$TMPF" && git commit -m x'
+  'cd "$(git rev-parse --git-common-dir)/.." && git checkout -b y'
+  'X=../../../.. && cd $X && git checkout -b y'
+  'export GIT_DIR=../../../../.git; git checkout -b y'
+  'bash <<< "cd ../../../.. && git checkout -b y"'
+)
+for c in "${_t50_deny[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W/scripts (#482 の同類は DENY のまま): $c" "$EXIT" "$STDOUT"
+done
+rm -f "$_CWD_WT/.crewvia-env"
+
 
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then

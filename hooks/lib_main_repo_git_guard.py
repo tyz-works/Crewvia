@@ -1101,6 +1101,40 @@ _RULE_SAFE_SUBST_RE = re.compile(
     r'(?:(?!(?(dash)\t*)(?P=delim)\n)[^\n]*\n)*(?(dash)\t*)(?P=delim)\n[ \t\n]*\)')
 
 
+# #482: 読み取りだけの git (§17.19 の破壊的の集合の外) の置換。_RULE_SAFE_SUBST_RE の 4 つより広い (log / show / diff / status 等)。
+# 語は全部 _PLAIN_CHARS 相当の裸の語 (変数・入れ子の置換・; & | < > を含まない)。git の直後がサブコマンド。
+_READONLY_GIT_SUBST_BODY = (r'git (?:rev-parse|describe|merge-base|rev-list|log|show|diff|status|ls-files|ls-tree|name-rev|'
+                            r'cat-file|shortlog)(?: +[A-Za-z0-9_./:=@%+,~^-]+)*')
+_READONLY_GIT_SUBST_RE = re.compile(r'\$\(' + _READONLY_GIT_SUBST_BODY + r'\)|`' + _READONLY_GIT_SUBST_BODY + '`')
+
+
+def _has_unruled_subst(word, with_cat_heredoc):
+    """語に、読めない置換 ($( ) / バッククォート) が残っているか。読み取りだけの git の置換は数えない。with_cat_heredoc なら
+    引用された区切り語の cat ヒアドキュメント (_RULE_SAFE_SUBST_RE) も数えない (出力がデータになる位置だけで使う)。"""
+    # --output=<path> は git が書くので読み取りだけではない (`git log --output=.git` は W の .git を上書きする)
+    w = _READONLY_GIT_SUBST_RE.sub(lambda m: m.group(0) if '--output' in m.group(0) else '', word)
+    if with_cat_heredoc:
+        w = _RULE_SAFE_SUBST_RE.sub('', w)
+    return '$(' in w or '`' in w
+
+
+def _git_substs_are_data(words, cur, anchors):
+    """#482 (§17.23.4): 素の git segment (置換を含む) を「評価器が追えない segment」として扱わなくてよいか。評価器は置換が
+    あると UNCERTAIN を返し位置も -C も追わないので、ここで次の全部を確かめる (どれか欠けたら False = 従来どおり)。
+    - サブコマンドまでの語は `git <サブコマンド>` だけ (-C / --git-dir / --work-tree / -c が無い・サブコマンドも置換でない)
+    - 置換はサブコマンドより後ろの引数の値 (`commit -m "$(cat <<'EOF' …)"`・`-m "$(git log -1 --format=%s)"`) だけで、
+      読み取りだけの git の置換か引用された区切り語の cat ヒアドキュメントだけ (置換の中身は _nested_deny が別に評価する)
+    - git の動く位置 (cur) が主 checkout でない (決まらない = 素の `cd $UNKNOWN && git commit` と同じ OK)"""
+    if cur is not None and _in_main_checkout(cur, anchors):
+        return False
+    call = _git_effective_dir(words[1:], None)
+    n_rest = len(call.rest_words)
+    pre, rest = words[:len(words) - n_rest], words[len(words) - n_rest:]
+    if len(pre) != 2 or any(('$(' in w or '`' in w or w.startswith('-')) for w, _ in pre):
+        return False
+    return not any(_has_unruled_subst(w, True) for w, _ in rest)
+
+
 def _plain_bare_word(text, known):
     """裸の語が素直か。先頭にだけ既知の変数 ($NAME / ${NAME}・値が空でない) を置ける。"""
     m = _VAR_RE.match(text)
@@ -1537,16 +1571,16 @@ _EXEC_CAPABLE_TEXT_HEADS = frozenset({'awk', 'sed', 'rg', 'ugrep', 'man', 'less'
 _HEREDOC_OP_RE = re.compile(r'(?<!<)<<(?!<)')
 
 
-def _inert_text_segment(head, texts, sep):
+def _inert_text_segment(head, texts, sep, readonly_substs_ok=False):
     """説明文の受け手 (_TEXT_ONLY_HEADS から _EXEC_CAPABLE_TEXT_HEADS を除いたものと plan.sh) が、出力をパイプに流さず・
     ファイルに書かず・置換を含まない segment か (git の語は文字として出るだけ)。§17.22 と §17.23 が共有する 1 か所。"""
     text_only = (head in _TEXT_ONLY_HEADS and head not in _EXEC_CAPABLE_TEXT_HEADS) or head.endswith('scripts/plan.sh')
     writes = any('>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w) for w in texts)
-    has_subst = any('$(' in w or '`' in w for w in texts)
+    has_subst = any(_has_unruled_subst(w, False) if readonly_substs_ok else ('$(' in w or '`' in w) for w in texts)
     return text_only and sep != '|' and not writes and not has_subst
 
 
-def _may_run_destructive_git(command, known):
+def _may_run_destructive_git(command, known, readonly_substs_ok=False):
     """§17.22: command に破壊的な git (§17.19 の集合 = 文字列判定の DESTRUCTIVE_VERB_RE) がありうるか。言えなければ True。
 
     語は評価器と同じ _tokenize で読む (引用・バックスラッシュを剥がした後の語。置換は中身のまま語に残る)。
@@ -1593,7 +1627,7 @@ def _may_run_destructive_git(command, known):
             if DESTRUCTIVE_VERB_RE.search(' '.join(upto)) or (has_subst and DESTRUCTIVE_VERB_RE.search(text)):
                 return True
             continue
-        if _inert_text_segment(head, texts, sep):
+        if _inert_text_segment(head, texts, sep, readonly_substs_ok):  # #482 (§17.23 の判定だけ): 読み取りだけの git の置換は破壊的 git に数えない
             continue
         if _GIT_WORD_IN_TEXT_RE.search(text) or DESTRUCTIVE_VERB_RE.search(text):
             return True
@@ -1945,7 +1979,8 @@ def _may_return_to_main(parsed, anchors, cwd):
             return True  # export した GIT_DIR 等は後ろの git 全部に効く (git が動く位置でも、設定した位置でも見る)
         has_env = any(_GIT_ENV_RE.match(w) for w, _ in words)
         bare = kk == k and not any(_ASSIGN_RE.match(w) for w, _ in words[:k])  # 包みも前置きの代入も無い
-        if head == 'git' and bare and not has_env and not any('$(' in w or '`' in w for w, _ in words):
+        if head == 'git' and bare and not has_env and (
+                not any('$(' in w or '`' in w for w, _ in words) or _git_substs_are_data(words[kk:], cur, anchors)):
             continue  # 素の git の -C / --git-dir / --work-tree も評価器が追う
         # 評価器が追えない segment (包み・bash -c・GIT_* の前置き・置換): 破壊的 git がありうるなら、その位置が主
         # checkout か決まらない、または行き先を主 checkout へ向ける語があれば戻りうる
@@ -2120,7 +2155,7 @@ def _departure_deny(command, anchors, known, cwd, depth=0, force=False):
         return False
     if _nested_deny(parsed, anchors, lk, cwd, depth):
         return True
-    if _may_run_destructive_git(command, lk) and (_may_return_to_main(parsed, anchors, cwd) or _unresolved_destroy(parsed)):
+    if _may_run_destructive_git(command, lk, True) and (_may_return_to_main(parsed, anchors, cwd) or _unresolved_destroy(parsed)):
         return True
     return _string_exec_danger(parsed, command, anchors, lk, cwd, depth)
 

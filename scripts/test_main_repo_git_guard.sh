@@ -1243,7 +1243,7 @@ done
 _t48_s2=("cd $_T46_W && git checkout HEAD -- .crewvia-env && cd . && source .crewvia-env && git checkout -b y"
          "cd $_T46_W && git checkout HEAD -- .crewvia-env && cd $_T46_W && . .crewvia-env && git commit -m m"
          "cd $_T46_W && gh pr view 1 && cd . && source .crewvia-env && git commit -m m"
-         "cd $_T46_W && $CREWVIA_REPO_ROOT/scripts/plan.sh status && cd . && source .crewvia-env && git commit -m m"
+         "cd $_T46_W && $FAKE_REPO/scripts/plan.sh status && cd . && source .crewvia-env && git commit -m m"
          "git -C $_T46_W checkout HEAD -- .crewvia-env && cd $_T46_W && source .crewvia-env && git commit -m m")
 for c in "${_t48_s2[@]}"; do
   for d in "${_t48_dirs_main[@]}"; do
@@ -1356,13 +1356,65 @@ b'"; do
   done
 done
 
-# 7. gh の --body / --title の説明文は誤爆しない (gh は引数の文字列を実行しない)。置換は今までどおり deny
-for c in "gh pr create --title t --body \"git init --separate-git-dir=${_T48_GD}\"" \
-         "gh pr create --title t --body \"fix: git checkout -b x and git config core.bare\"" \
-         "gh pr comment 1 --body \"git init --separate-git-dir=x\""; do
+# 6b. コメントの中・引用された区切り語の heredoc の本文の「\ + 改行」はシェルが取り除かない (差し戻し 1 の 1・2)。
+#     結合した形と結合しない形の両方を判定し、どちらかが deny なら deny
+_t48_c6b_main=("git status # x \\
+git checkout -b y"
+               "cd $_T46_W && git status # x \\
+cd ../../../.. && git checkout -b y"
+               "cd $_T46_W && git commit -m \"\$(cat <<'XX'
+msg \\
+XX
+cd ../../../.. && git checkout -b y
+XX
+)\"")
+for c in "${_t48_c6b_main[@]}"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+for c in "git log -1 # x \\
+cd ../../../.. && git checkout -b y"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+done
+# 日常の形は OK のまま: 継続つきの push・本文に \ がある heredoc の commit・コメント付きの日常の形
+for c in "git push \\
+ origin HEAD" "git status # note" "git add -A && git commit -m m --allow-empty # wip \\" \
+         "git commit --allow-empty -m \"\$(cat <<'EOF'
+fix: a \\
+b
+EOF
+)\""; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+for c in "cd $_T46_W && git commit --allow-empty -m \"\$(cat <<'EOF'
+fix: a \\
+b
+EOF
+)\" && git push" "cd $_T46_W && source .crewvia-env && git status # note"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+
+# 7. gh は説明文の受け手にしない (差し戻し 1 の 4): gh alias set --shell / '!…' で引数の文字列をシェルが実行する
+# ('!git init …' の形は main (f0f4961) でも OK = 前からの穴。範囲外として §17.21.4-7 に書いた)
+for c in "gh alias set --shell zz 'git init --separate-git-dir=${FAKE_TARGET}/.git ${_T48_S}/n' && gh zz"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
     STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
-    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+for c in "gh alias set --shell zz 'git checkout -b y' && gh zz" "gh alias set zz '!git checkout -b y' && gh zz"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
   done
 done
 for c in "gh pr create --title t --body \"\$(git checkout -b z)\"" "gh pr create --title t --body \"\$(git init --separate-git-dir=${_T48_GD} n)\"" \

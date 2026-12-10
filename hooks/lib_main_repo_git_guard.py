@@ -137,7 +137,8 @@ git dir の init・--git-dir=<主 checkout の git dir> と init / worktree / co
 最初の区切り語の行で終わり、その行の後が空白と ) だけでなければ安全な置換でない (_RULE_SAFE_SUBST_RE)。(2) 規則の門の source .crewvia-env は
 先頭から source までに git / gh / plan.sh の段が 1 つでもあれば断る (cd では戻さない)。(3) 評価器が UNCERTAIN のとき、先頭が git の init / clone /
 config の segment も sub の後ろの引用付きの語を見る。(4) 包みの option の値 (env -u cat 等) は命令でない (_WRAPPER_OPTS・読めない option は
-説明文の受け手とみなさない)。(5) $'…' / $"…" の $ も剥がす。(6) 「バックスラッシュ + 改行」は decide の最初に取り除く。(7) gh は説明文の受け手。
+説明文の受け手とみなさない)。(5) $'…' / $"…" の $ も剥がす。(6) 「バックスラッシュ + 改行」を取り除いた形と元の形の両方を判定し、どちらかが DENY なら DENY。
+(7) gh は説明文の受け手にしない (gh alias set --shell / '!…' で文字列を実行できる)。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -257,8 +258,9 @@ def strip_quote_chars(command: str) -> str:
 
 
 def join_line_continuations(command: str) -> str:
-    """§17.21.4-6: 「バックスラッシュ + 改行」をシェルと同じに取り除く (シングルクォートの中は文字のまま)。
-    decide が最初に 1 回だけ通し、評価器 (_tokenize) と文字列判定の両方が同じ正規化後の文字列を見る
+    """§17.21.4-6: 「バックスラッシュ + 改行」を取り除いた形を返す (シングルクォートの中は文字のまま)。
+    コメントの中・引用された区切り語のヒアドキュメントの本文ではシェルは取り除かないが、この関数はそこを区別しない。
+    だから decide はこの形だけで判定せず、元の形と両方を (評価器と文字列判定の両方で) 判定して DENY の側を取る
     (改行で segment に割れて `env git init \\<改行> --separate-git-dir=x` の語が見えなくなるのを防ぐ)。
     エスケープされたバックスラッシュ (2 連続) の直後の改行は継続ではない。"""
     if '\\\n' not in command:
@@ -291,8 +293,8 @@ def join_line_continuations(command: str) -> str:
 
 # 語を実行せず文字として扱うだけの先頭の語 (echo "… --separate-git-dir=x" 等)。包みとみなさない
 _TEXT_ONLY_HEADS = frozenset({'echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ugrep', 'less', 'man', 'head',
-                              'tail', 'wc', 'sed', 'awk', 'diff', 'test', '[', '[[', 'tee', 'type', 'which', 'file',
-                              'gh'})  # gh: §17.21.4-7 (--body "…" は説明文。gh は引数の文字列を実行しない)
+                              'tail', 'wc', 'sed', 'awk', 'diff', 'test', '[', '[[', 'tee', 'type', 'which', 'file'})
+# gh は足さない (§17.21.4-7): `gh alias set --shell NAME '…'` / `gh alias set NAME '!…'` で引数の文字列をシェルで実行できる
 
 
 _WRAPPER_WORDS = frozenset({'env', 'nice', 'command', 'builtin', 'exec', 'time', 'timeout', 'nohup', 'sudo', 'xargs', 'ionice'})
@@ -1559,8 +1561,18 @@ def _may_run_destructive_git(command, known):
 
 
 def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
-    # §17.21.4-6: 「バックスラッシュ + 改行」はシェルが取り除く。評価器と文字列判定が同じ形を見るよう最初に 1 回だけ直す
-    command = join_line_continuations(command)
+    # §17.21.4-6 (差し戻し 1 の 1・2): 「バックスラッシュ + 改行」を取り除くかはシェルの文脈で決まる (コメントの中・
+    # 引用された区切り語のヒアドキュメントの本文では取り除かない)。読み方を新しく作らず、結合した形と結合しない形の
+    # 両方を同じ判定 (_decide_one = 評価器 + 文字列判定) に通し、どちらかが DENY なら DENY (fail-closed)。
+    # 結合しない形の答えは継続を扱う前と同じなので、この合成で DENY → OK になる形は無い。
+    first = _decide_one(command, repo_abs, target_dir, cwd)
+    joined = join_line_continuations(command)
+    if first == "DENY" or joined == command:
+        return first
+    return _decide_one(joined, repo_abs, target_dir, cwd)
+
+
+def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
     # 1) 作業ディレクトリと cd / -C を追った判定 (§17.17)。DENY は確定。OK は「破壊的な git が全部
     #    解決でき、どれも主 checkout の外」のとき確定 (文字列判定の誤爆 P3-2 を消す)。
     anchors = [os.path.realpath(repo_abs)]

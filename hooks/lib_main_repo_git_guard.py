@@ -111,6 +111,13 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 §17.19 (t003): 素直な形でも OK にするのは、(1) cd が確実に効いた (`_cd_surely_effective`: 最後の git より前に || が無い・
 最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
 みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
+§17.22 (P3-d・#474 差し戻し 2 でユーザーが方式を決定): 出発点 (.cwd) が主 checkout で、コマンドに破壊的な git が
+ありうる (_may_run_destructive_git。包み・bash -c / eval・置換・引用の中も) のに評価器が OK を言い切れないなら、
+decide が最後に DENY (文字列判定の「参照が無いので OK」で上書きしない)。評価器の早い UNCERTAIN (GIT_* の前置き・置換の
+中の git・読めない) も全部この規則を通る。OK を言い切れるかは評価器を rule_view でもう一度呼んで決める (追跡は同じで、最後の
+門が _rule_chain_ok: 同じ _tokenize の語で、cd から破壊的な git まで && だけ・間の段が cwd を動かさない (export / 代入 /
+cd の直後の source .crewvia-env / git / gh / 読み取り) ・置換は読み取りだけの git と引用された区切り語の cat ヒアドキュメント
+だけ)。答えを足すのは DENY の側だけ (出発点が主 checkout でなければ何も変えない)。
 §17.20 (F-1): 「主 checkout の外 (= worktree の中)」は _is_linked_worktree_under の 1 か所で決める。その位置から上に
 たどって最初の .git が `gitdir: ` で始まるファイルで、`<anchor>/.claude/worktrees/` の下にあるときだけ外。パスの文字列
 (`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
@@ -355,11 +362,17 @@ UNCERTAIN_ = "UNCERTAIN"
 
 
 class _Parsed:
-    """tokens: ('seg', [words]) / ('push',) / ('pop',)。word = (text, resolved: bool)"""
+    """tokens: ('seg', [words], sep) / ('push',) / ('pop',)。word = (text, resolved: bool)。sep = segment の後ろの
+    区切り `&&` `||` `;` `|` `&` `\n` か None (末尾・`(` `)` で切れた)。§17.22 の検出 (_may_run_destructive_git) が
+    `|` (出力を次へ流す) を見る。"""
 
     def __init__(self):
         self.tokens = []
         self.ok = True  # False = 引用符の未閉じ等で解釈しきれない
+        # §17.22 (#474 差し戻し 3): 規則の確かめ (_rule_chain_ok) が見る、同じ読み方で拾った事実
+        self.substs = 0          # 引用の外 / "…" の中のコマンド置換のうち _RULE_SAFE_SUBST_RE に当たらないものの数
+        self.heredoc_unsafe = False  # 区切り語が引用されていない本文に $ ` \ がある・本文が終わらない
+        self.redir_words = []    # 引用の外に < か > を含む語 (リダイレクト。`2>&1` / `>/dev/null` 以外は規則で断る)
 
 
 def _expand(text, known, quoted_single=False):
@@ -391,17 +404,21 @@ def _tokenize(command, known):
     pending_heredocs = []
     i, n = 0, len(command)
 
+    redir_here = False  # 現在の語に引用の外の < > があるか
+
     def end_word():
-        nonlocal buf, res
+        nonlocal buf, res, redir_here
         if buf is not None:
             words.append((buf, res))
-        buf, res = None, True
+            if redir_here:
+                parsed.redir_words.append(buf)
+        buf, res, redir_here = None, True, False
 
-    def end_seg():
+    def end_seg(sep=None):
         nonlocal words
         end_word()
         if words:
-            parsed.tokens.append(('seg', words))
+            parsed.tokens.append(('seg', words, sep))
         words = []
 
     def add(text, ok=True):
@@ -415,15 +432,21 @@ def _tokenize(command, known):
         if ch in ' \t':
             end_word(); i += 1
         elif ch == '\n':
-            end_seg(); i += 1
+            end_seg('\n'); i += 1
             while pending_heredocs:  # ヒアドキュメントの本文は読み飛ばす
-                delim, strip_tabs = pending_heredocs.pop(0)
+                delim, strip_tabs, quoted_delim = pending_heredocs.pop(0)
+                body, ended = [], False
                 while i < n:
                     j = command.find('\n', i)
                     line = command[i:] if j < 0 else command[i:j]
                     i = n if j < 0 else j + 1
                     if (line.lstrip('\t') if strip_tabs else line) == delim:
+                        ended = True
                         break
+                    body.append(line)
+                # 区切り語が引用されていなければ本文は展開される ($(…) / `…` が今のシェルで走る)
+                if not ended or (not quoted_delim and any(c in '\n'.join(body) for c in '$`\\')):
+                    parsed.heredoc_unsafe = True
         elif ch == '\\':
             if i + 1 < n:
                 if command[i + 1] != '\n':
@@ -445,6 +468,13 @@ def _tokenize(command, known):
                 if command[j] == '\\' and j + 1 < n and command[j + 1] in '"\\$`\n':
                     seg.append(command[j + 1] if command[j + 1] != '\n' else ''); j += 2
                     continue
+                if command[j] in '$`':
+                    m = _RULE_SAFE_SUBST_RE.match(command, j)
+                    if m:  # §17.22: 規則が読める置換は丸ごと 1 つの (決まらない) 語の一部
+                        seg.append(m.group(0)); j = m.end()
+                        continue
+                    if command[j] == '`' or command[j + 1:j + 2] == '(':
+                        parsed.substs += 1
                 if command[j] == '$' and command[j + 1:j + 2] == '(':  # 置換の中は丸ごと
                     depth, k = 0, j + 1
                     while k < n:
@@ -466,7 +496,11 @@ def _tokenize(command, known):
                 buf = ''
             i = j + 1
         elif ch == '$':
-            if command[i + 1:i + 2] == '(':
+            m = _RULE_SAFE_SUBST_RE.match(command, i)
+            if m:  # §17.22: 規則が読める置換 (読み取りだけの git・引用された区切り語の cat ヒアドキュメント)
+                add(m.group(0), ok=False); i = m.end()
+            elif command[i + 1:i + 2] == '(':
+                parsed.substs += 1
                 depth, k = 0, i + 1
                 while k < n:
                     if command[k] == '(':
@@ -488,19 +522,25 @@ def _tokenize(command, known):
             j = command.find('`', i + 1)
             if j < 0:
                 parsed.ok = False; break
+            if not _RULE_SAFE_SUBST_RE.match(command, i):
+                parsed.substs += 1
             add(command[i:j + 1], ok=False); i = j + 1
         elif ch == '#' and buf is None:
             j = command.find('\n', i)
             i = n if j < 0 else j
+        elif command.startswith('||', i):
+            end_seg('||'); i += 2
         elif ch in ';|':
-            end_seg(); i += 1
+            end_seg(ch); i += 1
         elif ch == '&':
             prev = command[i - 1] if i > 0 else ''
             nxt = command[i + 1] if i + 1 < n else ''
             if prev in '<>' or nxt == '>':
                 add('&'); i += 1  # `2>&1` / `&>file` はリダイレクト
+            elif nxt == '&':
+                end_seg('&&'); i += 2
             else:
-                end_seg(); i += 1
+                end_seg('&'); i += 1
         elif ch == '(':
             end_seg(); parsed.tokens.append(('push',)); i += 1
         elif ch == ')':
@@ -519,19 +559,25 @@ def _tokenize(command, known):
             k = j
             delim = []
             quote = None
+            quoted_delim = False
             while k < n and (quote or command[k] not in ' \t\n;&|()<>'):
                 if command[k] in '\'"' and quote in (None, command[k]):
                     quote = None if quote else command[k]
+                    quoted_delim = True
+                elif command[k] == '\\' and not quote:
+                    quoted_delim = True  # `<<\EOF` も引用 (本文は展開されない)。区切り語は `\` を除いた形
                 else:
                     delim.append(command[k])
                 k += 1
-            pending_heredocs.append((''.join(delim), strip_tabs))
+            pending_heredocs.append((''.join(delim), strip_tabs, quoted_delim))
             end_word(); i = k
         else:
+            if ch in '<>':
+                redir_here = True
             add(ch); i += 1
     end_seg()
     if pending_heredocs:
-        pass  # 本文が無い (here-string 風の入力など)。読み飛ばす物が無いだけ
+        parsed.heredoc_unsafe = True  # 本文が無い (here-string 風の入力など)。規則の確かめでは終わらない本文として断る
     return parsed
 
 
@@ -907,6 +953,19 @@ _PLAIN_SUBCOMMAND_RE = re.compile(r'[a-z][a-z\-]*')
 _PLAIN_DELIM_RE = re.compile(r'[A-Za-z0-9_]+')
 
 
+# §17.22: 規則 (_rule_chain_ok) が「git の動く場所を変えない」と読めるコマンド置換。_tokenize がこれに当たる置換を丸ごと
+# 1 つの (決まらない) 語の一部として読み、_Parsed.substs に数えない。これ以外の置換は規則の OK を出さない。
+#   (a) 読み取りだけの git: `$(git rev-parse --short HEAD)` とバッククォートの形。git の直後がサブコマンドで (前置きの
+#       -c / -C は置かない)、サブコマンドは何も書かない 4 つだけ、語は全部 _PLAIN_CHARS の裸の語。
+#   (b) 区切り語を引用した cat のヒアドキュメント: `$(cat <<'EOF'` … `EOF` `)` (Claude Code の既定の commit の書き方)。
+#       区切り語が引用されているので本文は展開されない。区切り語の行の後は空白と `)` だけ。
+_PLAIN_GIT_SUBST_BODY = r'git (?:rev-parse|describe|merge-base|rev-list)(?: +[A-Za-z0-9_./:=@%+,~^-]+)*'
+_RULE_SAFE_SUBST_RE = re.compile(
+    r'\$\(' + _PLAIN_GIT_SUBST_BODY + r'\)|`' + _PLAIN_GIT_SUBST_BODY + '`'
+    r'|\$\(cat[ \t]+<<(?P<dash>-?)[ \t]*(?P<q>[\'"])(?P<delim>[A-Za-z0-9_]+)(?P=q)[ \t]*\n'
+    r'(?:.*?\n)??(?(dash)\t*)(?P=delim)\n[ \t\n]*\)', re.S)
+
+
 def _plain_bare_word(text, known):
     """裸の語が素直か。先頭にだけ既知の変数 ($NAME / ${NAME}・値が空でない) を置ける。"""
     m = _VAR_RE.match(text)
@@ -1108,18 +1167,23 @@ def _is_destructive(sub, rest):
     return False
 
 
-def evaluate_by_cwd(command, anchors, cwd, known):
-    """DENY / OK / UNCERTAIN を返す。anchors は realpath 済みの主 checkout の集合。"""
+def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
+    """DENY / OK / UNCERTAIN を返す。anchors は realpath 済みの主 checkout の集合。
+
+    rule_view (§17.22): decide が規則 (出発点が主 checkout の破壊的 git) の OK を言い切れるかを確かめるときだけ True。
+    答えは「OK か、それ以外か」だけが使われる (それ以外 = DENY)。DENY の判定 (実効ディレクトリの追跡) は同じで、
+    最後の OK の門が §17.18 の _is_plain でなく §17.22 の _rule_chain_ok になる。GIT_* と置換の早い UNCERTAIN は通らず、
+    門が同じ _tokenize の語と事実 (_Parsed.substs 等) で断る (主 checkout 出発でないときの答えは変わらない)。"""
     parsed = _tokenize(command, known)
     if not parsed.ok:
         return UNCERTAIN_
     # git の対象を env で変える形 (GIT_DIR= / GIT_WORK_TREE= / GIT_INDEX_FILE= の代入・export) は追わない。
     # 評価器の「実効ディレクトリ」と git の本当の対象がずれるので、OK で文字列判定を上書きしない。
-    if re.search(r'\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)\b', command):
+    if not rule_view and re.search(r'\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)\b', command):
         return UNCERTAIN_
     # コマンド置換 ($(...) / バッククォート) の中の git はこの評価器では追わない。従来の文字列判定
     # (置換があればクォートを剥がさず元の文字列で見る = 検出漏れより誤検知) に任せる。
-    if _has_command_substitution_outside_single_quotes(command) \
+    if not rule_view and _has_command_substitution_outside_single_quotes(command) \
             and re.search(r'(?:\$\(|`).*\bgit\b', command, re.S):
         return UNCERTAIN_
     cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
@@ -1197,9 +1261,187 @@ def evaluate_by_cwd(command, anchors, cwd, known):
         return UNCERTAIN_
     # §17.18: OK で文字列判定の DENY を上書きしてよいのは、コマンド全体が許可リストの「素直な形」のときだけ。
     # 素直でなければ (包み・展開・引用のつなぎ・ヒアドキュメント等) UNCERTAIN = 文字列判定 (#468 前の答え)。
+    if rule_view:
+        return OK_ if _rule_chain_ok(parsed, anchors, cwd) else UNCERTAIN_
     if not _is_plain(command, known):
         return UNCERTAIN_
     return OK_
+
+
+# §17.22 (#474 差し戻し 3): 規則の門で「cwd を動かさない」とみなす段の補助。
+# 代入・export で書き換えると git の対象や cd の行き先・実行されるコマンドが変わる名前 (書けば規則の OK を出さない)
+_RULE_BAD_ASSIGN_RE = re.compile(
+    r'(?:GIT_[A-Za-z0-9_]*|CDPATH|PATH|HOME|PWD|OLDPWD|IFS|ENV|BASH_ENV|SHELLOPTS|BASHOPTS|PROMPT_COMMAND'
+    r'|BASH_FUNC_.*|LD_[A-Za-z0-9_]*)')
+_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# plan.sh pull が書く .crewvia-env の行 (shlex.quote の出力: 安全な文字だけの裸の値か '…')。これ以外の行があれば断る
+_CREWVIA_ENV_LINE_RE = re.compile(r"export CREWVIA_[A-Z0-9_]+=(?:[A-Za-z0-9@%+=:,./_-]*|'[^']*')")
+_CREWVIA_ENV_NAME = '.crewvia-env'
+
+
+def _crewvia_env_only_exports(directory):
+    """directory/.crewvia-env が plan.sh pull の書く形 (export CREWVIA_*=<値> の行だけ) か。読めない・symlink・
+    通常ファイルでない・大きい (4KB 超) なら False。source しても cd も git もしないと言えるのはこの形のときだけ。"""
+    path = os.path.join(directory, _CREWVIA_ENV_NAME)
+    try:
+        if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 4096:
+            return False
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return all(not line or _CREWVIA_ENV_LINE_RE.fullmatch(line) for line in text.split('\n'))
+
+
+def _rule_assign_ok(word):
+    """代入の語 (NAME=値) / export の引数 (NAME か NAME=値) の名前が _RULE_BAD_ASSIGN_RE でないか。"""
+    name = word.split('=', 1)[0]
+    return bool(_NAME_RE.fullmatch(name)) and not _RULE_BAD_ASSIGN_RE.fullmatch(name)
+
+
+def _rule_chain_ok(parsed, anchors, cwd):
+    """§17.22 の門: 出発点が主 checkout のコマンドで、評価器の追跡 (破壊的な git は全部 linked worktree の中) を
+    そのまま信じてよい形か。語と区切りは評価器と同じ _tokenize の結果 (parsed) だけを見る。
+
+    - 置換は _RULE_SAFE_SUBST_RE だけ (parsed.substs == 0)。引用されていない区切り語のヒアドキュメントの本文に
+      $ ` \\ が無い。リダイレクトは `N>&M` と `>/dev/null` だけ (ファイルに書かない)。サブシェル `( )` を置かない。
+    - 各段の先頭 (前置きの代入は名前が _RULE_BAD_ASSIGN_RE でないものだけ。値は問わない) は次のどれか:
+      cd (-P/-L と決まった行き先 1 つ。`-` 不可) / export (引数は全部 NAME か NAME=値) / 代入だけ /
+      source・. の `.crewvia-env` (cd の直後 = 間に代入・export・読み取りコマンドしか無く、その位置が主 checkout で
+      なく、ファイルが plan.sh pull の書く export の行だけ) / git (`git` か絶対パス。サブコマンドより前は -C <決まった語>
+      と _PLAIN_GIT_FLAGS だけ、サブコマンドは決まった英小文字の語。引数は問わない) / gh / 読み取りコマンド
+      (_PLAIN_READONLY) / plan.sh。それ以外 (包み・bash -c・eval・pushd・awk …) は断る。
+    - cd が確実に効く (_cd_surely_effective。gh と plan.sh は git と同じに数える: 最初の cd から最後の git / gh /
+      plan.sh まで && だけ・その前に || が無い・cd がパイプに無い)。
+    どの git がどこで動くかは評価器の追跡が決めている (主 checkout か決まらない位置なら、ここに来る前に DENY か
+    UNCERTAIN)。ここは「追跡の前提 (cd が効く・場所を変える語が無い・段が cwd を動かさない) が成り立つか」だけを見る。"""
+    if parsed.substs or parsed.heredoc_unsafe or not cwd:
+        return False
+    if any(not _PLAIN_REDIRECT_RE.fullmatch(w) for w in parsed.redir_words):
+        return False
+    cur = os.path.realpath(cwd)
+    after_cd = False
+    segs = []
+    for tok in parsed.tokens:
+        if tok[0] != 'seg':
+            return False
+        words, sep = tok[1], tok[2]
+        k = 0
+        while k < len(words) and _ASSIGN_RE.match(words[k][0]):
+            if not _rule_assign_ok(words[k][0]):
+                return False
+            k += 1
+        if k >= len(words):
+            segs.append(([('', False)], False, sep))
+            continue
+        (head, head_ok), args = words[k], words[k + 1:]
+        if not head_ok:
+            return False
+        kind = head
+        if head == 'cd':
+            pos = [a for a in args if a[0] not in ('-P', '-L')]
+            if len(pos) != 1 or not pos[0][1] or pos[0][0].startswith('-'):
+                return False
+            cur = _abs(pos[0][0], cur)
+            if cur is None:
+                return False
+            after_cd = True
+        elif head == 'export':
+            if k or not all(_rule_assign_ok(t) for t, _ok in args):
+                return False
+        elif head in ('source', '.'):
+            if k or args != [(_CREWVIA_ENV_NAME, True)] or not after_cd or _in_main_checkout(cur, anchors) \
+                    or not _crewvia_env_only_exports(cur):
+                return False
+        elif head == 'git' or _PLAIN_GIT_HEAD_RE.fullmatch(head):
+            j = 0
+            while j < len(args):
+                t, ok = args[j]
+                if t == '-C' and j + 1 < len(args) and args[j + 1][1]:
+                    j += 2
+                elif t in _PLAIN_GIT_FLAGS:
+                    j += 1
+                else:
+                    break
+            if j >= len(args) or not args[j][1] or not _PLAIN_SUBCOMMAND_RE.fullmatch(args[j][0]):
+                return False
+            kind, after_cd = 'git', False
+        elif head == 'gh' or (head.endswith('scripts/plan.sh')
+                              and (head == 'scripts/plan.sh' or head.endswith('/scripts/plan.sh'))):
+            kind, after_cd = 'git', False
+        elif head not in _PLAIN_READONLY:
+            return False
+        segs.append(([(kind, False)], False, sep))
+    return _cd_surely_effective(segs)
+
+
+def _starts_in_main_checkout(cwd, anchors):
+    """§17.22: 出発点 (.cwd) が主 checkout (anchor かその下で linked worktree の中でない) か。.cwd が無い・相対なら False。"""
+    return bool(cwd) and os.path.isabs(cwd) and _in_main_checkout(os.path.realpath(cwd), anchors)
+
+
+_GIT_WORD_IN_TEXT_RE = re.compile(r'(?<![\w.\-])git(?![\w.\-])')
+# §17.22 (#474 差し戻し 3 の 1): _TEXT_ONLY_HEADS のうち、引数の文字列をコマンドとして実行できるもの (awk の system()・
+# sed の e・rg / ugrep の --pre / --filter・man -P・less の !)。規則の検出ではこれらを説明文の受け手とみなさない
+# (包みと同じ: git の語があれば「ありうる」)。文字列判定 (string_binds_git_dir_unquoted) の扱いは変えない。
+_EXEC_CAPABLE_TEXT_HEADS = frozenset({'awk', 'sed', 'rg', 'ugrep', 'man', 'less'})
+_HEREDOC_OP_RE = re.compile(r'(?<!<)<<(?!<)')
+
+
+def _may_run_destructive_git(command, known):
+    """§17.22: command に破壊的な git (§17.19 の集合 = 文字列判定の DESTRUCTIVE_VERB_RE) がありうるか。言えなければ True。
+
+    語は評価器と同じ _tokenize で読む (引用・バックスラッシュを剥がした後の語。置換は中身のまま語に残る)。
+    - 読めない (引用符の未閉じ等)・segment の先頭の語が決まらない (`$G checkout …`) → True。
+    - 先頭が git: 評価器の _is_destructive か、サブコマンドまでの語 (`git -c alias.co=checkout co`) が DESTRUCTIVE_VERB_RE
+      に当たるか。サブコマンドより後ろの語は引数の値 (`git log --grep=checkout`・`git commit -m "…"`) なので見ない
+      (string_binds_git_dir_unquoted と同じ扱い)。ただし置換を含む segment は語を全部見る (`git log "$(git checkout …)"`)。
+    - 先頭が git でサブコマンドの語 (とそれより前の語) が決まらない (`git $SUB -b y`・`git ch$X`) → True。
+    - 先頭が説明文の受け手 (_TEXT_ONLY_HEADS から _EXEC_CAPABLE_TEXT_HEADS を除いたものと plan.sh): 出力をパイプに流さず・ファイルに書かず・置換を含まなければ見ない
+      (`plan.sh done … "git checkout は禁止"`・`echo "git checkout"`)。
+    - それ以外の先頭 (env / nice / timeout / command / exec / bash -c / sh -c / eval / xargs …): git の語が 1 つでもあれば
+      True (包みの中の git は行き先も動詞も追えない)。
+    - シェルに渡るヒアドキュメントの本文は _tokenize が読み飛ばすので、ヒアドキュメントがあれば元の文字列にも
+      DESTRUCTIVE_VERB_RE を当てる。"""
+    parsed = _tokenize(command, known)
+    if not parsed.ok:
+        return True
+    if _HEREDOC_OP_RE.search(mask_quotes(command)) and DESTRUCTIVE_VERB_RE.search(command):
+        return True
+    for tok in parsed.tokens:
+        if tok[0] != 'seg':
+            continue
+        words, sep = tok[1], tok[2]
+        k = 0
+        while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
+            k += 1
+        if k >= len(words):
+            continue
+        head, head_ok = words[k]
+        if not head_ok:
+            return True
+        texts = [w for w, _ in words[k:]]
+        text = ' '.join(texts)
+        has_subst = any('$(' in w or '`' in w for w in texts)
+        if _is_git_word(head):
+            call = _git_effective_dir(words[k + 1:], None)
+            if _is_destructive(call.sub, call.rest):
+                return True
+            # #474 差し戻し 3 の 2: サブコマンドの語 (とそれより前の語 = 値を取るオプションの値) が決まらなければ、
+            # どのサブコマンドかを言えない (`git $SUB -b y`・`git ch$X …`)。先頭の語が決まらない `$G checkout` と同じ扱い
+            if not all(ok for _t, ok in words[k + 1:len(words) - len(call.rest)]):
+                return True
+            upto = texts[:len(texts) - len(call.rest)]
+            if DESTRUCTIVE_VERB_RE.search(' '.join(upto)) or (has_subst and DESTRUCTIVE_VERB_RE.search(text)):
+                return True
+            continue
+        text_only = (head in _TEXT_ONLY_HEADS and head not in _EXEC_CAPABLE_TEXT_HEADS) or head.endswith('scripts/plan.sh')
+        writes = any('>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w) for w in texts)
+        if text_only and sep != '|' and not writes and not has_subst:
+            continue
+        if _GIT_WORD_IN_TEXT_RE.search(text) or DESTRUCTIVE_VERB_RE.search(text):
+            return True
+    return False
 
 
 def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
@@ -1215,6 +1457,13 @@ def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> 
         return "DENY"
     if verdict == OK_:
         return "OK"
+    # §17.22 (#474 差し戻し 2・ユーザー決定): 出発点 (.cwd) が主 checkout で、コマンドに破壊的な git がありうるのに
+    # 評価器が OK を言い切れない (UNCERTAIN) なら DENY。文字列判定の「参照が無いので OK」で上書きしない
+    # (cd の行き先が前の段で消える・包み・GIT_* の前置き・置換の中の git … は出発点のまま git が動きうる)。
+    # 読み取りだけの git の置換を素直な語として読む評価器が OK を出せる形だけ、今までどおり文字列判定に任せる。
+    if _starts_in_main_checkout(cwd, anchors) and _may_run_destructive_git(command, known) \
+            and evaluate_by_cwd(command, anchors, cwd, known, rule_view=True) != OK_:
+        return "DENY"
     # 2) 解決できない・解釈しきれないときは従来の文字列判定 (今までと同じ答え)
     return _decide_by_string(command, repo_abs, target_dir)
 

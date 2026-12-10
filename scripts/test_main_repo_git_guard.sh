@@ -871,6 +871,169 @@ for c in 'git checkout -b y' 'git commit -m m' 'git reset --hard'; do
   STDOUT=$(_run_cwd "cd t40-bound && $c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_blocked "cwd=worktree: cd t40-bound && $c" "$EXIT" "$STDOUT"
 done
+echo "--- Test 46 (#472 P3-d / §17.22): cwd=主 checkout で cd の行き先を消す/cd が失敗しうる区切りの後の破壊的 git → deny ---"
+_T46_REL=".claude/worktrees/${_CWD_WT#$FAKE_TARGET/.claude/worktrees/}"
+_T46_W="$_CWD_WT"
+mkdir -p "$FAKE_TARGET/scripts"  # cwd=T/scripts を skip させない (#474 差し戻し 1 の 3a)
+# 消し方の変種の再帰削除は --recursive で書く (classify_sh.sh は文字列の中の `rm -r $VAR` も BLOCK する。hook は実行しない)
+_t46=("git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b y"
+      "rm --recursive $_T46_W; cd $_T46_W; git checkout -b y"
+      "mv $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m"
+      "git worktree move $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m"
+      "cd $_T46_W; git commit -m m"
+      "cd $_T46_W || true; git commit -m m"
+      "pushd $_T46_W; git commit -m m"
+      "cd $_T46_W
+git commit -m m"
+      "cd $_T46_W & git commit -m m"
+      "cd /nonexistent-t46; git checkout -b y"
+      "test -d $_T46_W || cd $_T46_W && git commit -m m"
+      "test -d /nonexistent-t46 || cd $_T46_W && git checkout -b y"
+      "echo x | cd $_T46_W && git commit -m m"
+      "cd $_T46_W && git commit -m m || git reset --hard"
+      # #474 差し戻し 1 の 2: 引用・バックスラッシュ付きの cd / pushd (評価器が cd と認めるのと同じ語で区切りを見る)
+      "rm --recursive $_T46_W; \"cd\" $_T46_W; git checkout -b y"
+      "git worktree remove --force $_T46_W; 'cd' $_T46_W; git checkout -b y"
+      "\"cd\" /nonexistent-t46; git checkout -b y"
+      "\"cd\" $_T46_W || true; git commit -m m"
+      "c\\d /nonexistent-t46; git commit -m m"
+      "\"pushd\" $_T46_W; git commit -m m"
+      "'pushd' /nonexistent-t46; git checkout -b y"
+      "\\pushd /nonexistent-t46; git commit -m m"
+      "builtin cd /nonexistent-t46; git commit -m m"
+      "command \"cd\" $_T46_W; git commit -m m"
+      "\"cd\" $_T46_W & git commit -m m"
+      "echo x | 'cd' $_T46_W && git commit -m m")
+for c in "${_t46[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 相対パスの原形 (所見の原文。cwd=T でだけ W を指す) と、その引用の変種
+for c in "git worktree remove --force $_T46_REL; cd $_T46_REL; git checkout -b y" \
+         "git worktree remove --force $_T46_REL; \"cd\" $_T46_REL; git checkout -b y" \
+         "rm --recursive $_T46_REL; c\\d $_T46_REL; git checkout -b y"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
+done
+# 誤爆しない側: && だけで worktree に入る形・読み取りだけの git・cwd が W / W/scripts・cwd 無し
+for c in "cd $_T46_W && git commit -m m" "cd $_T46_W && git checkout -b y" "git status; cd $_T46_W; git status" \
+         "git fetch origin; git log -1" "cd \"$_T46_W\" && git commit -m m" "\"cd\" $_T46_W && git commit -m m" \
+         "cd $_T46_REL && git commit -m m"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
+done
+for c in "cd $_T46_W; git commit -m m" "git worktree remove --force x; cd $_T46_W; git commit -m m" \
+         "git worktree add --detach ${TMPDIR_TEST}/t46-s && cd ${TMPDIR_TEST}/t46-s && git log -1"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+echo "--- Test 47 (#474 差し戻し 2 / §17.22): 出発点が主 checkout の破壊的 git は評価器が OK を言い切れなければ deny (早い UNCERTAIN・包みも) ---"
+_t47=("git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b \"\$(git rev-parse --short HEAD)\""
+      "git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b \`git rev-parse --short HEAD\`"
+      "git worktree remove --force $_T46_W; cd $_T46_W; GIT_DIR=.git git checkout -b y"
+      "git checkout -b \"\$(git rev-parse --short HEAD)\""
+      "GIT_DIR=.git git checkout -b y"
+      "env git checkout -b y" "nice git commit -m m" "timeout 5 git reset --hard" "command git checkout -b y"
+      "exec git commit -m m" "bash -c 'git checkout -b y'" "sh -c 'git commit -m m'" "eval 'git checkout -b y'"
+      "eval \"git branch -D x\"" "cd $_T46_W && env git commit -m m" "cd $_T46_W && bash -c 'git commit -m m'"
+      "cd $_T46_W; env git commit -m m" "echo checkout -b y | xargs git" "git -c alias.co=checkout co -b y"
+      "G=git; \$G checkout -b y" "cd $_T46_W && (true) && git commit -m m")
+for c in "${_t47[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 誤爆しない側: && だけで worktree に入る形 (読み取りだけの git の置換を含む)・読み取りだけの git・説明文
+for c in "cd $_T46_W && git checkout -b \"\$(git rev-parse --short HEAD)\"" \
+         "cd $_T46_W && git checkout -b \`git rev-parse --short HEAD\`" \
+         "cd $_T46_W && git add . && git commit -m m && git push" "cd \"$_T46_W\" && git checkout -b y" \
+         "git status" "git log --grep=checkout -1" "git fetch origin && git log -1" "git status; git log -1; git diff" \
+         "git diff HEAD~1 -- x | head" "./scripts/plan.sh done t001 \"git checkout -b x\" --mission m" \
+         "echo \"git checkout\""; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# #474 差し戻し 3 の 1・2: 文字列を実行できる受け手 (awk / sed / rg / ugrep) とサブコマンドが決まらない git → deny
+_t47c=("awk 'BEGIN{system(\"git checkout -b y\")}'" "sed -n '1e git checkout -b y' README" \
+       "rg --pre 'git checkout -b y' x ." "ugrep --filter='*:git checkout -b y' x" \
+       "git \$SUB -b y" "git \"\$SUB\" -b y" "git \${SUB} -b y" "S=checkout; git \$S -b y" "git ch\$X -b y" \
+       "git -C . \$SUB -b y" "git -c \$K co -b y")
+# 差し戻し 3 の 3 の deny のまま側: 場所を変える語の置換・変数・pushd / cd -・; でつなぐ・source <他>・GIT_* の代入・
+# 書き出し・展開されるヒアドキュメント・置換の中の破壊的 git・source が cd の直後でない
+_t47d=("cd \"\$(echo $_T46_W)\" && git commit -m m" "cd $_T46_W && pushd . && git commit -m m"
+       "cd $_T46_W && cd - && git commit -m m" "cd $_T46_W && git --git-dir=\$(echo .git) commit -m m"
+       "cd $_T46_W && GIT_DIR=\$(echo .git) git commit -m m" "cd $_T46_W && git -C \"\$(pwd)\" commit -m m"
+       "cd $_T46_W; source .crewvia-env; git commit -m m" "cd $_T46_W && source other.sh && git commit -m m"
+       "cd $_T46_W && export GIT_DIR=.git && git commit -m m" "cd $_T46_W && GIT_WORK_TREE=. git commit -m m"
+       "cd $_T46_W && export CDPATH=/ && git commit -m m"
+       "cd $_T46_W && echo x > .git && git commit -m m" "cd $_T46_W && git commit -m \"\$(git checkout -b z)\""
+       "cd $_T46_W && git commit -F - <<EOF
+\$(git checkout -b z)
+EOF"
+       "cd $_T46_W && git status && source .crewvia-env && git commit -m m"
+       "cd $_T46_W && source .crewvia-env; git commit -m m" "cd $_T46_W && bash -c 'git commit -m m'")
+for c in "${_t47c[@]}" "${_t47d[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 差し戻し 3 の 3 (不変条件 2): && で worktree に入り、間の段が cwd を動かさない形は OK のまま
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t47_ok_for() { # <W の書き方>
+  local w="$1"
+  _t47ok=("cd $w && source .crewvia-env && git add -A && git commit -m m && git push"
+          "cd $w && . .crewvia-env && git commit -m m"
+          "cd $w && source .crewvia-env && cd scripts && git commit -m m"
+          "cd $w && git commit -m \"\$(cat <<'EOF'
+fix (P2: git checkout) \`x\` \$Y
+EOF
+)\""
+          "cd $w && git add . && git commit -m \"\$(cat <<'EOF'
+msg
+
+Co-Authored-By: a <b@c>
+EOF
+)\" && git push"
+          "cd $w && git commit -F - <<'EOF'
+msg git checkout \$X \`y\`
+EOF"
+          "cd $w && export X=1 && git commit -m m" "cd $w && export X=1 && export Y=2 && git add . && git commit -m m && git push"
+          "cd $w && git checkout -b \"task/\$CREWVIA_TASK_ID\"" "cd $w && cd scripts && git checkout -b \"task/\$CREWVIA_TASK_ID\""
+          "cd $w && gh pr create --title t --body \"fix: git checkout handling\""
+          "cd $w && git push -u origin HEAD && gh pr create --title t --body \"git reset --hard \$X\"")
+}
+for pair in "$FAKE_TARGET|$_T46_W" "$FAKE_TARGET/scripts|$_T46_W" "$FAKE_TARGET|$_T46_REL"; do
+  d=${pair%%|*}; _t47_ok_for "${pair#*|}"
+  for c in "${_t47ok[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# .crewvia-env が plan.sh pull の書く形 (export CREWVIA_*= の行だけ) でなければ source を cwd を動かさない段とみなさない
+for body in "cd /\n" "export CREWVIA_X=\$(pwd)\n" "export GIT_DIR=x\n"; do
+  printf "$body" > "$_CWD_WT/.crewvia-env"
+  STDOUT=$(_run_cwd "cd $_T46_W && source .crewvia-env && git commit -m m" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=T: .crewvia-env=[$body]: cd W && source .crewvia-env && git commit -m m" "$EXIT" "$STDOUT"
+done
+rm -f "$_CWD_WT/.crewvia-env"
+STDOUT=$(_run_cwd "cd $_T46_W && source .crewvia-env && git commit -m m" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=T: .crewvia-env が無い: cd W && source .crewvia-env && git commit -m m" "$EXIT" "$STDOUT"
+# 規則は出発点が主 checkout のときだけ: cwd=W / W/scripts の包み・置換は今までどおり (文字列判定の答え)
+for c in "env git commit -m m" "bash -c 'git commit -m m'" "git checkout -b \"\$(git rev-parse --short HEAD)\""; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_CWD_WT/scripts/.git" ] && [ ! -e /tmp/t40-out ]; then
   pass "Test 40 の fixture は変わっていない (hook は何も実行しない)"
 else

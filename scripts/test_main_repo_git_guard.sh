@@ -1521,6 +1521,64 @@ STDOUT=$(_run_cwd 'cd scripts && git status' "$_CWD_WT" "${_target_env[@]}"); EX
 _assert_not_blocked "cwd=W (日常): cd scripts && git status" "$EXIT" "$STDOUT"
 STDOUT=$(_run_cwd "cd $_CWD_WT && source .crewvia-env && git add -A && git commit -m x && git push" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
 _assert_not_blocked "cwd=T: cd W && source .crewvia-env && git add -A && git commit && git push" "$EXIT" "$STDOUT"
+
+# 差し戻し 1 (attempt 2) の 1・2: 誤爆の側。heredoc の commit の本文の `1)` `A)` (引用 heredoc の本文は置換の中身でない)・
+# find -exec の読み取り
+_t49_r1_h1=$'git commit -m "$(cat <<\'EOF\'\nfix: 1) `cd .. && git reset --hard` here\nEOF\n)"'
+_t49_r1_h2=$'git commit -m "$(cat <<\'EOF\'\nA) `cd ../../../.. && git checkout -b y` を DENY\n1) env git -C $X checkout -b y を DENY\nEOF\n)"'
+_t49_r1_plan=$'scripts/plan.sh done t001 --result-file - <<\'EOF\'\n1) `cd ../../../.. && git reset --hard` と rm .git を DENY\nEOF'
+for c in "$_t49_r1_h1" "$_t49_r1_h2" "$_t49_r1_plan" 'find . -type f -exec grep -l foo {} +' 'find . -maxdepth 2 -type f -exec ls -l {} \;' \
+         "find . -name '*.py' -exec wc -l {} +"; do
+  for d in "${_t49_wt[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/} (差し戻し 1 の 1・2): ${c%%$'\n'*}" "$EXIT" "$STDOUT"
+  done
+done
+for c in 'find . -type f -exec grep -l foo {} +' 'find . -maxdepth 2 -type f -exec ls -l {} \;'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T (差し戻し 1 の 2): $c" "$EXIT" "$STDOUT"
+done
+for c in 'find . -name .git -exec rm {} +' "find . -exec sh -c 'x' {} \\;"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W (find -exec の消す命令・シェル): $c" "$EXIT" "$STDOUT"
+done
+
+# 差し戻し 1 の 3〜6: 穴 (export した GIT_DIR・代入した変数の .git・git dir を問い合わせる cd・代入した変数の cd・
+# here-string と heredoc で書いたファイル)
+_t49_r1_w=('export GIT_DIR=../../../../.git; git checkout -b y' 'export GIT_DIR=../../../../.git && git checkout -b y'
+           'GIT_DIR=../../../../.git; git checkout -b y' 'export GIT_WORK_TREE=../../../.. GIT_DIR=../../../../.git; git commit -m x'
+           'D=.git && rm $D && git checkout -b y' 'D=.git; rm "$D"; git checkout -b y' 'export D=.git && rm $D && git commit -m x'
+           'rm $UNKNOWN && git checkout -b y'
+           'cd "$(git rev-parse --git-common-dir)/.." && git checkout -b y' 'cd $(git rev-parse --git-dir)/../.. && git commit -m x'
+           "cd \"\$(git worktree list | head -1 | cut -d' ' -f1)\" && git checkout -b y"
+           'pushd "$(git rev-parse --git-common-dir)/.." && git checkout -b y' 'X=../../../.. && cd $X && git checkout -b y'
+           'bash <<< "cd ../../../.. && git checkout -b y"' $'cat <<\'E\' | sh\ncd ../../../.. && git checkout -b y\nE'
+           $'cat > '"$_T49_S"$'/f <<\'EOF\'\ncd ../../../.. && git checkout -b y\nEOF\nbash '"$_T49_S/f")
+for c in "${_t49_r1_w[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W (差し戻し 1 の 3〜6): ${c%%$'\n'*}" "$EXIT" "$STDOUT"
+done
+for c in 'export GIT_DIR=../../../../../.git; git checkout -b y' 'D=../.git && rm $D && git checkout -b y' \
+         'X=../../../../.. && cd $X && git checkout -b y' 'bash <<< "cd ../../../../.. && git checkout -b y"'; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W/scripts (差し戻し 1 の 3〜6): $c" "$EXIT" "$STDOUT"
+done
+for d in "${_t49_all[@]}"; do
+  STDOUT=$(_run_cwd "D=$_CWD_WT/.git && rm \$D" "$d" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=${d#$FAKE_TARGET}: D=W/.git && rm \$D" "$EXIT" "$STDOUT"
+done
+# 同じ形の日常は OK のまま (W の中に留まる代入・読み取りの GIT_DIR・show-toplevel の cd・here-string を読むだけの命令)
+_t49_r1_ok=('D=scripts/x.txt && rm $D && git commit -m x' 'X=scripts && cd $X && git status' 'export GIT_DIR=../../../../.git; git status'
+            'cd "$(git rev-parse --show-toplevel)" && git add -A && git commit -m x' 'grep -c foo <<< "git checkout -b y"'
+            'bash -c "git commit -m x"' "python3 -c 'print(1)' && git commit -m x"
+            'cd "$(git rev-parse --git-common-dir)/.." && git status' 'cd "$(git rev-parse --show-toplevel)" && echo "git checkout -b x"'
+            'cd "$(git rev-parse --show-toplevel)" && '"$_t49_r1_h1")
+for c in "${_t49_r1_ok[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=W (差し戻し 1 の日常): $c" "$EXIT" "$STDOUT"
+done
+STDOUT=$(_run_cwd 'X=.. ; cd $X && git commit -m x' "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+_assert_not_blocked "cwd=W/scripts (差し戻し 1 の日常): X=.. ; cd \$X && git commit -m x" "$EXIT" "$STDOUT"
 [ ! -e "$_T49_S/nn" ] && [ -f "$_CWD_WT/.git" ] && [ -f "$FAKE_TARGET/.git/HEAD" ] && pass "Test 49 の fixture は変わっていない (hook は何も実行しない)" \
   || fail "Test 49 の fixture が変わった"
 rm -f "$_CWD_WT/.crewvia-env"

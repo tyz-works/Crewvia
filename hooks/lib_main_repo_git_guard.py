@@ -147,7 +147,10 @@ dd / find -delete / bash -c の中身で消す・動かす・上書きする・�
 その位置で評価器に通す (DENY なら DENY)・評価器が追えない segment (包み・GIT_* の前置き) に破壊的 git と主 checkout へ戻る語
 (行き先が決まらない・主 checkout)・パイプで sh / bash に渡る文字列・書いて実行するファイル・sed e・awk system・bash -c / eval
 の中身に、結び付けの語か破壊的 git、があれば DENY。読み方は評価器と同じ _tokenize の語・worktree の中かは
-_is_linked_worktree_under の 1 か所。
+_is_linked_worktree_under の 1 か所。差し戻し 1: 置換の中身は _tokenize の語から取り規則の置換 (引用 heredoc の cat) は
+見ない・find -exec は消す命令 / シェルだけ数える・export / 代入した GIT_* と同じコマンドの代入 (_local_known) を追う・
+git dir を問い合わせる置換の cd は主 checkout へ戻る・決まらない削除 + 破壊的 git は DENY・here-string の語と
+heredoc の本文 (_Parsed.herestrings / heredocs) を実行経路の中身として見る・位置は評価器と同じ _seg_head_index / _cd_step。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -495,6 +498,9 @@ class _Parsed:
         self.substs = 0          # 引用の外 / "…" の中のコマンド置換のうち _RULE_SAFE_SUBST_RE に当たらないものの数
         self.heredoc_unsafe = False  # 区切り語が引用されていない本文に $ ` \ がある・本文が終わらない
         self.redir_words = []    # 引用の外に < か > を含む語 (リダイレクト。`2>&1` / `>/dev/null` 以外は規則で断る)
+        # §17.23 (差し戻し 1 の 6): 文字列を実行する経路が読む、同じ読み方で拾った事実
+        self.herestrings = []    # `<<<` の直後の語 (展開後の文字列)
+        self.heredocs = {}       # 本文を読み飛ばしたヒアドキュメント: 宣言した segment の tokens の位置 -> [本文, …]
 
 
 def _expand(text, known, quoted_single=False):
@@ -527,13 +533,17 @@ def _tokenize(command, known):
     i, n = 0, len(command)
 
     redir_here = False  # 現在の語に引用の外の < > があるか
+    herestring_next = False  # 次に終わる語が `<<<` の語か
 
     def end_word():
-        nonlocal buf, res, redir_here
+        nonlocal buf, res, redir_here, herestring_next
         if buf is not None:
             words.append((buf, res))
             if redir_here:
                 parsed.redir_words.append(buf)
+            if herestring_next:
+                parsed.herestrings.append(buf)
+                herestring_next = False
         buf, res, redir_here = None, True, False
 
     def end_seg(sep=None):
@@ -556,7 +566,7 @@ def _tokenize(command, known):
         elif ch == '\n':
             end_seg('\n'); i += 1
             while pending_heredocs:  # ヒアドキュメントの本文は読み飛ばす
-                delim, strip_tabs, quoted_delim = pending_heredocs.pop(0)
+                delim, strip_tabs, quoted_delim, seg_at = pending_heredocs.pop(0)
                 body, ended = [], False
                 while i < n:
                     j = command.find('\n', i)
@@ -566,6 +576,7 @@ def _tokenize(command, known):
                         ended = True
                         break
                     body.append(line)
+                parsed.heredocs.setdefault(seg_at, []).append('\n'.join(body))
                 # 区切り語が引用されていなければ本文は展開される ($(…) / `…` が今のシェルで走る)
                 if not ended or (not quoted_delim and any(c in '\n'.join(body) for c in '$`\\')):
                     parsed.heredoc_unsafe = True
@@ -671,6 +682,7 @@ def _tokenize(command, known):
             # here-string。`<<<` を 1 つの語として進める (2 文字目から `<<` を heredoc と読み、続く語を
             # 区切り語として飲み込まない)
             end_word(); i += 3
+            herestring_next = True
         elif ch == '<' and command[i:i + 2] == '<<':
             j = i + 2
             strip_tabs = command[j:j + 1] == '-'
@@ -691,7 +703,8 @@ def _tokenize(command, known):
                 else:
                     delim.append(command[k])
                 k += 1
-            pending_heredocs.append((''.join(delim), strip_tabs, quoted_delim))
+            # 宣言した segment は、この後の end_seg で tokens の今の末尾の位置に入る
+            pending_heredocs.append((''.join(delim), strip_tabs, quoted_delim, len(parsed.tokens)))
             end_word(); i = k
         else:
             if ch in '<>':
@@ -1289,6 +1302,29 @@ def _is_destructive(sub, rest):
     return False
 
 
+def _cd_step(head, args, cur):
+    """cd / pushd / popd の後の位置 (評価器と §17.23 の _walk_segments が共有する 1 か所)。決まらなければ None。"""
+    if head == 'popd':
+        return None
+    pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
+    if not pos:
+        return _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
+    t, ok = pos[0]
+    # §17.20.4: 行き先がフック時点で無くても「cd は失敗するから元の位置のまま」とはみなさない。同じコマンドの
+    # 前の段が実行時に作りうる (許可リストの中の worktree add / clone / init は途中のディレクトリを作る)。
+    # 無い行き先はそのまま位置にし、_in_main_checkout が「worktree だと言えない」(= anchor の配下なら主 checkout)
+    # の側に倒す。
+    return _abs(t, cur) if (ok and t != '-') else None
+
+
+def _seg_head_index(words):
+    """評価器が segment の命令とみなす語の位置 (先頭の skip 語・代入を飛ばす)。無ければ len(words)。"""
+    k = 0
+    while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
+        k += 1
+    return k
+
+
 def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
     """DENY / OK / UNCERTAIN を返す。anchors は realpath 済みの主 checkout の集合。
 
@@ -1331,9 +1367,7 @@ def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
         # のように sub の前に置いた形) では足す (UNCERTAIN = 文字列判定の DENY)。
         string_binding = string_binds_git_dir(seg_text)
         cur_before = cur
-        k = 0
-        while k < len(words) and (words[k][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[k][0])):
-            k += 1
+        k = _seg_head_index(words)
         if k >= len(words):
             continue
         head = words[k][0]
@@ -1343,19 +1377,8 @@ def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
             uncertain = True
         if not _is_git_word(head) and string_binding:
             uncertain = True  # 包みの中の結び付けは行き先を追えない (どこで動いても主 checkout の git dir を指しうる)
-        if head in ('cd', 'pushd'):
-            pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
-            if not pos:
-                cur = _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
-            else:
-                t, ok = pos[0]
-                # §17.20.4: 行き先がフック時点で無くても「cd は失敗するから元の位置のまま」とはみなさない。同じコマンドの
-                # 前の段が実行時に作りうる (許可リストの中の `git worktree add` / `git clone` / `git init` は途中の
-                # ディレクトリを作る)。無い行き先はそのまま位置にし、_in_main_checkout が「worktree だと言えない」
-                # (= anchor の配下なら主 checkout) の側に倒す。
-                cur = _abs(t, cur) if (ok and t != '-') else None
-        elif head == 'popd':
-            cur = None
+        if head in ('cd', 'pushd', 'popd'):
+            cur = _cd_step(head, args, cur)
         elif _is_git_word(head):
             call = _git_effective_dir(args, cur)
             # §17.21: 主 checkout の git dir を結び付ける git は、破壊的な動詞でなくてもそれ自体が主 checkout を壊しうる
@@ -1514,6 +1537,15 @@ _EXEC_CAPABLE_TEXT_HEADS = frozenset({'awk', 'sed', 'rg', 'ugrep', 'man', 'less'
 _HEREDOC_OP_RE = re.compile(r'(?<!<)<<(?!<)')
 
 
+def _inert_text_segment(head, texts, sep):
+    """説明文の受け手 (_TEXT_ONLY_HEADS から _EXEC_CAPABLE_TEXT_HEADS を除いたものと plan.sh) が、出力をパイプに流さず・
+    ファイルに書かず・置換を含まない segment か (git の語は文字として出るだけ)。§17.22 と §17.23 が共有する 1 か所。"""
+    text_only = (head in _TEXT_ONLY_HEADS and head not in _EXEC_CAPABLE_TEXT_HEADS) or head.endswith('scripts/plan.sh')
+    writes = any('>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w) for w in texts)
+    has_subst = any('$(' in w or '`' in w for w in texts)
+    return text_only and sep != '|' and not writes and not has_subst
+
+
 def _may_run_destructive_git(command, known):
     """§17.22: command に破壊的な git (§17.19 の集合 = 文字列判定の DESTRUCTIVE_VERB_RE) がありうるか。言えなければ True。
 
@@ -1561,9 +1593,7 @@ def _may_run_destructive_git(command, known):
             if DESTRUCTIVE_VERB_RE.search(' '.join(upto)) or (has_subst and DESTRUCTIVE_VERB_RE.search(text)):
                 return True
             continue
-        text_only = (head in _TEXT_ONLY_HEADS and head not in _EXEC_CAPABLE_TEXT_HEADS) or head.endswith('scripts/plan.sh')
-        writes = any('>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w) for w in texts)
-        if text_only and sep != '|' and not writes and not has_subst:
+        if _inert_text_segment(head, texts, sep):
             continue
         if _GIT_WORD_IN_TEXT_RE.search(text) or DESTRUCTIVE_VERB_RE.search(text):
             return True
@@ -1572,21 +1602,31 @@ def _may_run_destructive_git(command, known):
 
 # ---------------------------------------------------------------------------
 # §17.23 (20261210-git-guard-from-worktree): worktree 出発で主 checkout へ戻る・anchor の下の .git を壊す形。
-# 読み方は評価器と同じ _tokenize の語。判定は DENY を足すだけ (OK で何かを上書きしない)。
+# 読み方は評価器と同じ _tokenize の語 (置換の中身・here-string・ヒアドキュメントの本文も _tokenize が拾った事実から取る)。
+# 位置の追い方は評価器と同じ _seg_head_index + _cd_step。判定は DENY を足すだけ (OK で何かを上書きしない)。
 # A: anchor の下の .git (T/.git・linked worktree の .git ファイル・その中) を消す・動かす・上書きする命令は、出発点も
 #    後ろの git の有無も問わず DENY。`.git` で始まる別名 (.gitignore 等) は対象外 (語が .git そのものか、. で始まる
-#    glob / 波括弧で .git になりうるものだけ)。
+#    glob / 波括弧で .git になりうるものだけ)。同じコマンドの代入 (D=.git) は追ってから判定する (_local_known)。
 # B/C: 出発点が linked worktree で評価器が UNCERTAIN のとき、(i) 主 checkout へ戻りうる語 (cd / pushd / -C / --git-dir /
-#    --work-tree / GIT_* の行き先が主 checkout か決まらない) と破壊的 git が同じコマンドにある、(ii) 置換の中身・bash -c の
-#    文字列・パイプで sh に渡る文字列・書いて実行するファイル・sed e / awk system が、評価器で DENY になる (主 checkout で
-#    動く・結び付ける) か、結び付けの語・破壊的 git を含む、なら DENY。
+#    --work-tree / GIT_* (前置き・export・代入) の行き先が主 checkout か決まらない・cd の行き先が git dir を問い合わせる
+#    置換) と破壊的 git が同じコマンドにある、(ii) 置換の中身・bash -c の文字列・パイプ / here-string / ヒアドキュメントで
+#    sh に渡る文字列・書いて実行するファイル・sed e / awk system が、評価器で DENY になる (主 checkout で動く・結び付ける)
+#    か、結び付けの語 (§17.21 の string_binds_git_dir)・破壊的 git (§17.19) を含む、(iii) 行き先の決まらない削除
+#    (rm $X 等) の後ろに破壊的 git がある、なら DENY。
 # ---------------------------------------------------------------------------
+# 以下の集合は §17.23 で新設した (既存の集合の言い換えではない)。シェル・インタプリタ・.git を壊しうる命令。
 _SHELL_HEADS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'eval', 'source', '.'})
 _INTERPRETER_HEADS = frozenset({'python', 'python3', 'perl', 'ruby', 'node', 'lua'})
 _WT_DESTROY_ALL = frozenset({'rm', 'unlink', 'rmdir', 'shred', 'mv', 'truncate', 'mkdir', 'tee'})
 _WT_DESTROY_DEST = frozenset({'cp', 'ln', 'install'})
 _WT_ANCESTOR_CMDS = frozenset({'rm', 'unlink', 'rmdir', 'shred', 'mv'})
+_WT_UNRESOLVED_DESTROY = _WT_ANCESTOR_CMDS | {'truncate'}
+_GIT_ENV_NAMES = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'})
 _GIT_ENV_RE = re.compile(r'^(?:export\s+)?GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)=')
+_DECLARE_HEADS = frozenset({'export', 'declare', 'typeset', 'local', 'readonly'})
+# 差し戻し 1 の 5 (a): cd / pushd の行き先に置くと主 checkout (の git dir の近く) へ戻る、git dir を問い合わせる置換
+_GIT_DIR_PROBE_RE = re.compile(
+    r'(?:\$\(|`)[^)`]*\bgit\b[^)`]*?(?:\brev-parse\b[^)`]*?--(?:git-common-dir|git-dir|absolute-git-dir)\b|\bworktree\s+list\b)')
 _NESTED_MAX_DEPTH = 3
 
 
@@ -1655,8 +1695,8 @@ def _seg_command(words):
 
 
 def _walk_segments(parsed, cwd):
-    """(words, sep, cur) を順に返す。cur は評価器と同じ cd / pushd / popd / () の追い方 (決まらなければ None)。
-    cd を含む segment の words には cd の前の位置を渡す (cur_before)。"""
+    """(words, sep, cur) を順に返す。cur はその segment の前の位置。位置の追い方は評価器と同じ (_seg_head_index で
+    命令を決め、_cd_step で cd / pushd / popd を追い、`( )` は stack)。決まらなければ None。"""
     cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
     stack = []
     for tok in parsed.tokens:
@@ -1667,19 +1707,9 @@ def _walk_segments(parsed, cwd):
             continue
         words, sep = tok[1], tok[2]
         yield words, sep, cur
-        sc = _seg_command(words)
-        if sc is None:
-            continue
-        head, args, _k = sc
-        if head in ('cd', 'pushd'):
-            pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
-            if not pos:
-                cur = _abs(os.environ.get('HOME', ''), cur) if os.environ.get('HOME') else None
-            else:
-                t, ok = pos[0]
-                cur = _abs(t, cur) if (ok and t != '-') else None
-        elif head == 'popd':
-            cur = None
+        k = _seg_head_index(words)
+        if k < len(words) and words[k][0] in ('cd', 'pushd', 'popd'):
+            cur = _cd_step(words[k][0], words[k + 1:], cur)
 
 
 def _operands(args):
@@ -1692,8 +1722,51 @@ def _operands(args):
     return out
 
 
+def _assignments(words):
+    """segment が代入だけ (`X=…` / `export X=…` / `declare X=…`) なら、その (名前, 値, 解決済み) の組。
+    命令の前置きの代入 (`X=1 cmd`) は空 (その命令にだけ効く)。"""
+    k = _seg_head_index(words)
+    if k >= len(words):
+        cand = words
+    elif words[k][0] in _DECLARE_HEADS:
+        cand = [w for w in words[k + 1:] if not w[0].startswith('-')]
+    else:
+        return []
+    return [(w.split('=', 1)[0], w.split('=', 1)[1], ok) for w, ok in cand if _ASSIGN_RE.match(w)]
+
+
+def _local_known(command, known):
+    """差し戻し 1 の 4・5 (b): 同じコマンドの代入 (`D=.git && rm $D`・`X=../../../.. && cd $X`) を known に足した写し。
+    値の決まる代入だけを足す (2 巡: `X=.git; Y=$X`)。DENY を足す判定 (§17.23) だけが使い、評価器の OK の門には渡さない。"""
+    out = dict(known)
+    for _ in range(2):
+        parsed = _tokenize(command, out)
+        if not parsed.ok:
+            break
+        for tok in parsed.tokens:
+            if tok[0] == 'seg':
+                for name, val, ok in _assignments(tok[1]):
+                    if ok and val:
+                        out[name] = val
+    return out
+
+
+def _find_exec_destroys(rest):
+    """差し戻し 1 の 2: find の -exec / -execdir / -ok / -okdir が動かす命令が、消す・書く命令かシェル・インタプリタか
+    (決まらなければ True)。grep / ls 等の読み取りは数えない。"""
+    sc = _seg_command(rest)
+    if sc is None:
+        return True
+    head, _args, k = sc
+    if not rest[k][1] or head == '{}':
+        return True
+    return (head in _WT_DESTROY_ALL or head in _WT_DESTROY_DEST or head in _SHELL_HEADS or head in _INTERPRETER_HEADS
+            or head in ('dd', 'find', 'xargs') or bool(re.match(r'python[0-9.]*$', head)))
+
+
 def _dotgit_clobbered(command, anchors, known, cwd, depth=0):
     """§17.23 A。command が anchor の下の .git を消す・動かす・上書きする・作り直す形か。"""
+    known = _local_known(command, known)
     parsed = _tokenize(command, known)
     if not parsed.ok:
         return False
@@ -1734,7 +1807,9 @@ def _dotgit_clobbered(command, anchors, known, cwd, depth=0):
                 return True
         elif head == 'find':
             ws = [w for w, _ in args]
-            if any(w in ('-delete', '-exec', '-execdir', '-ok', '-okdir') for w in ws):
+            destroys = '-delete' in ws or any(
+                _find_exec_destroys(args[i + 1:]) for i, w in enumerate(ws) if w in ('-exec', '-execdir', '-ok', '-okdir'))
+            if destroys:
                 roots = []
                 for w, ok in args:
                     if w.startswith('-') or w in ('(', '!', ')'):
@@ -1764,7 +1839,7 @@ def _dotgit_clobbered(command, anchors, known, cwd, depth=0):
                 for t, ok in _operands(call.rest_words[1:]):
                     p = _abs(t, call.base) if ok else None
                     if p:
-                        removed.append(p)  # 決まらない対象は照合できない (限界。Result に書く)
+                        removed.append(p)  # 決まらない対象は照合できない (限界。§17.23.4)
             elif removed and _is_destructive(call.sub, call.rest):
                 # worktree を消して作り直した場所 (消えた W は git が上の主 checkout を見つける) で後ろの破壊的 git が動く
                 for p in call.places:
@@ -1774,10 +1849,17 @@ def _dotgit_clobbered(command, anchors, known, cwd, depth=0):
 
 
 def _subst_bodies(text):
-    """text の中の $( … ) (括弧の対応) とバッククォートの中身 (一番外側だけ)。"""
+    """text (_tokenize が読んだ 1 語) の中の $( … ) とバッククォートの中身 (一番外側だけ)。差し戻し 1 の 1: _tokenize が
+    丸ごと 1 つの語として読んだ規則の置換 (_RULE_SAFE_SUBST_RE = 読み取りだけの git・引用された区切り語の cat
+    ヒアドキュメント) は中身を見ない (引用された本文は展開されない。本文の `1)` で置換が閉じたと読まない)。"""
     out = []
     i, n = 0, len(text)
     while i < n:
+        if text[i] in '$`':
+            m = _RULE_SAFE_SUBST_RE.match(text, i)
+            if m:
+                i = m.end()
+                continue
         if text.startswith('$(', i):
             depth, k = 0, i + 1
             while k < n:
@@ -1799,21 +1881,20 @@ def _subst_bodies(text):
     return out
 
 
+_TEXT_PUNCT_RE = re.compile(r'[(){}\[\]"\'`;|&<>]')
+
+
 def _text_danger(text):
-    """文字列 (実行されるかもしれない説明文) に、主 checkout の git dir の結び付け・破壊的 git があるか。"""
+    """文字列 (実行されるかもしれない説明文) に、破壊的 git (§17.19 の DESTRUCTIVE_VERB_RE) か主 checkout の git dir の
+    結び付け (§17.21 の string_binds_git_dir。config の読み取りの除外も同じ) があるか。awk の `system("git …")` のように
+    語が記号でつながる形は、記号を空白にしてから当てる。"""
     if not _GIT_WORD_IN_TEXT_RE.search(text):
         return False
-    if DESTRUCTIVE_VERB_RE.search(text):
-        return True
-    for m in re.finditer(r'--[A-Za-z][A-Za-z-]*', text):
-        key = m.group(0)
-        if len(key) >= 4 and _SEPARATE_GIT_DIR.startswith(key):
-            return True
-    return bool(re.search(r'core\.(?:worktree|bare)', text, re.I))
+    return bool(DESTRUCTIVE_VERB_RE.search(text)) or string_binds_git_dir(_TEXT_PUNCT_RE.sub(' ', text))
 
 
 def _target_may_be_main(text, ok, cur, anchors):
-    """行き先 (cd の引数・-C / --git-dir / --work-tree の値) が主 checkout か、決まらないか。"""
+    """行き先 (cd の引数・-C / --git-dir / --work-tree / GIT_* の値) が主 checkout か、決まらないか。"""
     p = _abs(text, cur) if ok else None
     if p is None:
         return True
@@ -1825,9 +1906,9 @@ def _target_may_be_main(text, ok, cur, anchors):
 def _has_unresolved_cd(parsed, cwd):
     """cd / pushd の行き先が決まらない (未知の変数・置換) segment があるか。"""
     for words, _sep, _cur in _walk_segments(parsed, cwd):
-        sc = _seg_command(words)
-        if sc and sc[0] in ('cd', 'pushd'):
-            pos = [a for a in sc[1] if not (a[0].startswith('-') and a[0] != '-')]
+        k = _seg_head_index(words)
+        if k < len(words) and words[k][0] in ('cd', 'pushd'):
+            pos = [a for a in words[k + 1:] if not (a[0].startswith('-') and a[0] != '-')]
             if pos and not pos[0][1]:
                 return True
     return False
@@ -1836,24 +1917,39 @@ def _has_unresolved_cd(parsed, cwd):
 def _may_return_to_main(parsed, anchors, cwd):
     """§17.23 B (i): 出発点から主 checkout へ戻りうる語があるか (行き先が主 checkout か決まらない cd / pushd / -C /
     --git-dir / --work-tree / GIT_*=)。W の中に留まる相対 (`cd scripts` `cd ..` from W/scripts) は戻りではない。"""
-    for words, _sep, cur in _walk_segments(parsed, cwd):
+    env_targets = []  # 差し戻し 1 の 3: export / 代入だけの segment で設定した GIT_* の (値, 解決済み, 設定した位置)
+    probed = False  # 差し戻し 1 の 5 (a): 直前の cd の行き先が git dir を問い合わせる置換だった
+    for words, sep, cur in _walk_segments(parsed, cwd):
+        k = _seg_head_index(words)
+        if k >= len(words) or words[k][0] in _DECLARE_HEADS:
+            env_targets += [(v, ok, cur) for name, v, ok in _assignments(words) if name in _GIT_ENV_NAMES]
+            continue
         sc = _seg_command(words)
         if sc is None:
             continue
-        head, args, _k = sc
+        head, args, kk = sc
+        if head in ('cd', 'pushd'):
+            # 差し戻し 1 の 5 (a): 行き先が git dir を問い合わせる置換 (`cd "$(git rev-parse --git-common-dir)/.."`) は
+            # 主 checkout へ戻るとみなす。素の cd は評価器が追う (位置が決まらなければ後ろの git 側で UNCERTAIN)
+            # (後ろの segment は主 checkout とみなす。破壊的 git が後ろにあるときだけ DENY = 読み取りの git status は OK)
+            probed = any(_GIT_DIR_PROBE_RE.search(w) for w, _ in args)
+            continue
+        if head == 'popd' or _inert_text_segment(words[kk][0], [w for w, _ in words[kk:]], sep):
+            continue  # echo "git checkout …" 等の説明文は git を動かさない (§17.22 と同じ 1 か所で決める)
+        seg_text = ' '.join(w for w, _ in words)
+        destructive = bool(DESTRUCTIVE_VERB_RE.search(seg_text))
+        if destructive and probed:
+            return True
+        if destructive and any(_target_may_be_main(v, ok, c, anchors) or _target_may_be_main(v, ok, cur, anchors)
+                               for v, ok, c in env_targets):
+            return True  # export した GIT_DIR 等は後ろの git 全部に効く (git が動く位置でも、設定した位置でも見る)
         has_env = any(_GIT_ENV_RE.match(w) for w, _ in words)
-        if head in ('cd', 'pushd', 'popd'):
-            continue  # 素の cd は評価器が追う (位置が決まらなければ後ろの git 側で UNCERTAIN)
-        first = 0
-        while first < len(words) and (words[first][0] in _LEADING_SKIP_WORDS or _ASSIGN_RE.match(words[first][0])):
-            first += 1
-        bare = first == _k and not any(_ASSIGN_RE.match(w) for w, _ in words[:first])  # 包みも前置きの代入も無い
+        bare = kk == k and not any(_ASSIGN_RE.match(w) for w, _ in words[:k])  # 包みも前置きの代入も無い
         if head == 'git' and bare and not has_env and not any('$(' in w or '`' in w for w, _ in words):
             continue  # 素の git の -C / --git-dir / --work-tree も評価器が追う
         # 評価器が追えない segment (包み・bash -c・GIT_* の前置き・置換): 破壊的 git がありうるなら、その位置が主
         # checkout か決まらない、または行き先を主 checkout へ向ける語があれば戻りうる
-        seg_text = ' '.join(w for w, _ in words)
-        if not DESTRUCTIVE_VERB_RE.search(seg_text):
+        if not destructive:
             continue  # 読み取りだけの git (env git -C .. status) は戻っても実害が無い
         if cur is None or _in_main_checkout(cur, anchors):
             return True
@@ -1870,13 +1966,41 @@ def _may_return_to_main(parsed, anchors, cwd):
     return False
 
 
+def _unresolved_destroy(parsed):
+    """差し戻し 1 の 4: 行き先の決まらない語 (`rm $D`・`mv "$X" y`) を消す・動かす segment があるか。後ろに破壊的 git が
+    あれば、W の .git を消して上の主 checkout で動きうる (出発点が linked worktree のときだけ使う)。"""
+    for tok in parsed.tokens:
+        if tok[0] != 'seg':
+            continue
+        sc = _seg_command(tok[1])
+        if sc and sc[0] in _WT_UNRESOLVED_DESTROY and any(not ok for _t, ok in _operands(sc[1])):
+            return True
+    return False
+
+
 def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
-    """§17.23 B/C (ii): 文字列をシェルが実行する経路の中に、危険なものがあるか。"""
+    """§17.23 B/C (ii): 文字列をシェルが実行する経路の中に、危険なものがあるか。経路に乗る文字列は _tokenize が拾った
+    語・here-string の語 (parsed.herestrings)・ヒアドキュメントの本文 (parsed.heredocs) から取る (差し戻し 1 の 6)。"""
+    seg_index = {id(tok[1]): i for i, tok in enumerate(parsed.tokens) if tok[0] == 'seg'}
+    herestrings = set(parsed.herestrings)
+
+    def extras(words):
+        """segment に付いた here-string の語とヒアドキュメントの本文。"""
+        return [w for w, _ in words if w in herestrings] + parsed.heredocs.get(seg_index.get(id(words)), [])
+
+    def payload_danger(text, cur):
+        if _text_danger(text):
+            return True
+        return depth < _NESTED_MAX_DEPTH and _departure_deny(text, anchors, known, cur or '', depth + 1, True)
+
     prior = []  # (words, sep)
-    written = {}  # 書いたファイル (realpath) -> それまでの segment の文字列
+    written = {}  # 書いたファイル (realpath) -> それまでの segment の文字列 (本文・here-string を含む)
     for words, sep, cur in _walk_segments(parsed, cwd):
         sc = _seg_command(words)
+        ext = extras(words)
         seg_text = ' '.join(w for w, _ in words)
+        seg_full = '\n'.join([seg_text] + ext)
+        so_far = ' '.join(x for ws, _s in prior for x, _ in ws)
         # 書き込み先 (リダイレクト・tee) を覚える
         for i, (w, ok) in enumerate(words):
             if w in parsed.redir_words and '>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w):
@@ -1884,22 +2008,20 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 t = m.group(1) if m and m.group(1) else (words[i + 1][0] if i + 1 < len(words) else '')
                 p = _abs(t, cur) if t else None
                 if p:
-                    written[p] = ' '.join(x for ws, _s in prior for x, _ in ws) + ' ' + seg_text
+                    written[p] = so_far + '\n' + seg_full
         if sc is not None:
             head, args, _k = sc
             if head == 'tee':
                 for t, ok in _operands(args):
                     p = _abs(t, cur) if ok else None
                     if p:
-                        written[p] = ' '.join(x for ws, _s in prior for x, _ in ws) + ' ' + seg_text
-            ops = _operands(args)
+                        written[p] = so_far + '\n' + seg_full
+            ops = [o for o in _operands(args) if o[0] not in herestrings]
             if head in _SHELL_HEADS:
                 payload = None
                 if head == 'eval':
                     payload = ' '.join(w for w, _ in args)
-                elif head in ('source', '.'):
-                    pass
-                else:
+                elif head not in ('source', '.'):
                     for i, (w, _ok) in enumerate(args):
                         if w.startswith('-') and not w.startswith('--') and 'c' in w and i + 1 < len(args):
                             payload = args[i + 1][0]
@@ -1918,10 +2040,10 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     j = len(prior)
                     while j > 0 and prior[j - 1][1] == '|':
                         j -= 1
-                        chain.append(' '.join(x for x, _ in prior[j][0]))
-                    if _text_danger(' '.join(chain)) or _text_danger(seg_text):
+                        chain.append('\n'.join([' '.join(x for x, _ in prior[j][0])] + extras(prior[j][0])))
+                    if _text_danger('\n'.join(chain)) or _text_danger(seg_text):
                         return True
-                    if _HEREDOC_OP_RE.search(mask_quotes(command)) and _text_danger(command):
+                    if any(payload_danger(t, cur) for t in ext):
                         return True
             elif head == 'sed':
                 if any(re.search(r'(?:^|[\s;{}!0-9$,])e(?:\s|;|$)', w) or re.search(r's(.).*\1.*\1[A-Za-z0-9]*e[A-Za-z0-9]*$', w)
@@ -1932,8 +2054,9 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                         and _text_danger(seg_text):
                     return True
             elif head in _INTERPRETER_HEADS or re.match(r'python[0-9.]*$', head):
-                if any(w in ('-c', '-e') for w, _ in args) and _text_danger(seg_text) \
-                        and (string_binds_git_dir_unquoted(seg_text) or re.search(r'--sep|core\.(?:worktree|bare)', seg_text)):
+                # インタプリタは結び付けの語だけ見る (§17.21。破壊的 git の語は文字列の値でありうる)
+                if any(w in ('-c', '-e') for w, _ in args) and _GIT_WORD_IN_TEXT_RE.search(seg_text) \
+                        and string_binds_git_dir(_TEXT_PUNCT_RE.sub(' ', seg_text)):
                     return True
         prior.append((words, sep))
     return False
@@ -1961,6 +2084,24 @@ def _nested_deny(parsed, anchors, known, cwd, depth):
     return False
 
 
+_LEADING_TOPLEVEL_CD_RE = re.compile(r'^([ \t]*cd[ \t]+)"?\$\(git rev-parse --show-toplevel\)"?(?=[ \t]*(?:&&|;|\n|$))')
+
+
+def _resolve_leading_toplevel(command, cwd, anchors):
+    """差し戻し 1 の 5: 出発点が linked worktree で、先頭の cd の行き先が `$(git rev-parse --show-toplevel)` なら、行き先は
+    その worktree の root (出発点から上にたどって最初の .git ファイルの場所)。その path に置き換えた形を返す
+    (`cd "$(git rev-parse --show-toplevel)" && git commit -m "$(cat <<'EOF' …)"` を誤爆させない)。DENY を足す判定だけが使う。"""
+    m = _LEADING_TOPLEVEL_CD_RE.match(command)
+    if not m or not (cwd and os.path.isabs(cwd)):
+        return command
+    d = os.path.realpath(cwd)
+    while d != '/' and not os.path.lexists(d + '/.git'):
+        d = os.path.dirname(d)
+    if "'" in d or not os.path.isfile(d + '/.git') or not _starts_in_linked_worktree(d, anchors):
+        return command
+    return m.group(1) + "'" + d + "'" + command[m.end():]
+
+
 def _departure_deny(command, anchors, known, cwd, depth=0, force=False):
     """§17.23 B/C。出発点が linked worktree で評価器が UNCERTAIN のコマンド (force: 入れ子の文字列は評価器の答えを問わない)
     が、主 checkout へ戻る・結び付ける形か。"""
@@ -1969,14 +2110,19 @@ def _departure_deny(command, anchors, known, cwd, depth=0, force=False):
         return True
     if not force and verdict != UNCERTAIN_:
         return False
-    parsed = _tokenize(command, known)
+    command = _resolve_leading_toplevel(command, cwd, anchors)
+    # 差し戻し 1 の 4・5 (b): 同じコマンドの代入を追った known で、評価器が主 checkout の破壊的 git を見つけるなら DENY
+    lk = _local_known(command, known)
+    if lk != known and evaluate_by_cwd(command, anchors, cwd, lk) == DENY_:
+        return True
+    parsed = _tokenize(command, lk)
     if not parsed.ok:
         return False
-    if _nested_deny(parsed, anchors, known, cwd, depth):
+    if _nested_deny(parsed, anchors, lk, cwd, depth):
         return True
-    if _may_run_destructive_git(command, known) and _may_return_to_main(parsed, anchors, cwd):
+    if _may_run_destructive_git(command, lk) and (_may_return_to_main(parsed, anchors, cwd) or _unresolved_destroy(parsed)):
         return True
-    return _string_exec_danger(parsed, command, anchors, known, cwd, depth)
+    return _string_exec_danger(parsed, command, anchors, lk, cwd, depth)
 
 
 def _starts_in_linked_worktree(cwd, anchors):

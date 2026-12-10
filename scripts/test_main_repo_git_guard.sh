@@ -871,6 +871,40 @@ for c in 'git checkout -b y' 'git commit -m m' 'git reset --hard'; do
   STDOUT=$(_run_cwd "cd t40-bound && $c" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
   _assert_blocked "cwd=worktree: cd t40-bound && $c" "$EXIT" "$STDOUT"
 done
+echo "--- Test 46 (#472 P3-d / §17.22): cwd=主 checkout で cd の行き先を消す/cd が失敗しうる区切りの後の破壊的 git → deny ---"
+_T46_REL=".claude/worktrees/${_CWD_WT#$FAKE_TARGET/.claude/worktrees/}"
+_T46_W="$_CWD_WT"
+for c in "git worktree remove --force $_T46_W; cd $_T46_W; git checkout -b y" \
+         "rm -r $_T46_W; cd $_T46_W; git checkout -b y" \
+         "mv $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m" \
+         "git worktree move $_T46_W ${_T46_W}.moved; cd $_T46_W; git commit -m m" \
+         "cd $_T46_W; git commit -m m" \
+         "cd $_T46_W || true; git commit -m m" \
+         "pushd $_T46_W; git commit -m m" \
+         "cd $_T46_W
+git commit -m m" \
+         "cd $_T46_W & git commit -m m" \
+         "cd /nonexistent-t46; git checkout -b y"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    [ -d "$d" ] || continue
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 誤爆しない側: && だけで worktree に入る形・読み取りだけの git・cwd が W / W/scripts・cwd 無し
+for c in "cd $_T46_W && git commit -m m" "cd $_T46_W && git checkout -b y" "git status; cd $_T46_W; git status" \
+         "git fetch origin; git log -1"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T: $c" "$EXIT" "$STDOUT"
+done
+for c in "cd $_T46_W; git commit -m m" "git worktree remove --force x; cd $_T46_W; git commit -m m" \
+         "git worktree add --detach ${TMPDIR_TEST}/t46-s && cd ${TMPDIR_TEST}/t46-s && git log -1"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_CWD_WT/scripts/.git" ] && [ ! -e /tmp/t40-out ]; then
   pass "Test 40 の fixture は変わっていない (hook は何も実行しない)"
 else

@@ -111,6 +111,7 @@ segment の先頭が cd / git / 読み取りコマンド / plan.sh で、語は�
 §17.19 (t003): 素直な形でも OK にするのは、(1) cd が確実に効いた (`_cd_surely_effective`: 最後の git より前に || が無い・
 最初の cd から最後の git まで && だけ・cd がパイプに無い) ときと、(2) 文字列判定 (DESTRUCTIVE_VERB_RE) が破壊的と
 みなしうる segment が主 checkout で動かない (動くのに評価器の _is_destructive に当たらなければ UNCERTAIN) ときだけ。
+§17.22 (P3-d): 出発点 (.cwd) が主 checkout で、cd / pushd の後に主 checkout の外で動く破壊的 git があり、cd が確実に効くと言えない形 (`;` / 改行 / `||` / `|` / `&` の後ろ) なら DENY (cd の行き先が前の段で消えうる)。UNCERTAIN の文字列判定には流さない。
 §17.20 (F-1): 「主 checkout の外 (= worktree の中)」は _is_linked_worktree_under の 1 か所で決める。その位置から上に
 たどって最初の .git が `gitdir: ` で始まるファイルで、`<anchor>/.claude/worktrees/` の下にあるときだけ外。パスの文字列
 (`.claude/worktrees/` で始まるか) では決めない (worktree の root でない中間ディレクトリ・消した後の残り・W/.. では git は
@@ -1075,6 +1076,19 @@ def _is_plain(command, known):
     return _cd_surely_effective(segs)
 
 
+def _cd_may_fail_before_git(command, known):
+    """§17.22: cd が失敗しても後ろの git が動きうる形か。素直な形なら _cd_surely_effective の否定。素直でない形は
+    `&&` だけでつないだものを除き (区切りを引用の外で見る) 「動きうる」とみなす。"""
+    segs = _plain_segments(command, known)
+    if segs and all(_plain_segment(w, h, known) for w, h, _ in segs):
+        return not _cd_surely_effective(segs)
+    masked = mask_quotes(command)
+    m = re.search(r'\b(?:cd|pushd|popd)\b', masked)
+    if not m:
+        return False
+    return bool(re.search(r'[;\n|]|(?<!&)&(?!&)', masked[m.end():]))
+
+
 def _cd_surely_effective(segs):
     """t003 (#469 レビュー P1-1): 評価器は cd がすべて今のシェルで効いたとして追う。それが構造で言えるときだけ True。
 
@@ -1125,6 +1139,11 @@ def evaluate_by_cwd(command, anchors, cwd, known):
     cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
     stack = []
     uncertain = False
+    # §17.22 (P3-d): 出発点が主 checkout で、cd / pushd / popd の後に主 checkout の外 (または決まらない場所) で動く
+    # 破壊的な git があるか。cd が失敗すると git は出発点 (= 主 checkout) のまま動く。
+    start_main = cur is not None and _in_main_checkout(cur, anchors)
+    cd_seen = False
+    cd_risk = False
     for tok in parsed.tokens:
         if tok[0] == 'push':
             stack.append(cur); continue
@@ -1157,6 +1176,8 @@ def evaluate_by_cwd(command, anchors, cwd, known):
             uncertain = True
         if not _is_git_word(head) and string_binding:
             uncertain = True  # 包みの中の結び付けは行き先を追えない (どこで動いても主 checkout の git dir を指しうる)
+        if head in ('cd', 'pushd', 'popd'):
+            cd_seen = True
         if head in ('cd', 'pushd'):
             pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
             if not pos:
@@ -1191,8 +1212,15 @@ def evaluate_by_cwd(command, anchors, cwd, known):
                 continue
             if in_main:
                 return DENY_
+            if cd_seen:
+                cd_risk = True
             if unknown:
                 uncertain = True
+    # §17.22 (P3-d): 出発点が主 checkout のとき、cd の後の破壊的な git が「cd が確実に効く」と構造で言えない形
+    # (`;` / 改行 / `||` / `|` / `&` の後ろ・素直でない形) なら、cd の行き先が前の段で消えうる (git worktree remove・rm -r・
+    # mv …) ので git が出発点のまま動きうる。UNCERTAIN (文字列判定の「参照が無いので OK」) に任せず DENY。
+    if start_main and cd_risk and _cd_may_fail_before_git(command, known):
+        return DENY_
     if uncertain:
         return UNCERTAIN_
     # §17.18: OK で文字列判定の DENY を上書きしてよいのは、コマンド全体が許可リストの「素直な形」のときだけ。

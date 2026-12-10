@@ -960,6 +960,72 @@ for c in "cd $_T46_W && git checkout -b \"\$(git rev-parse --short HEAD)\"" \
     _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
   done
 done
+# #474 差し戻し 3 の 1・2: 文字列を実行できる受け手 (awk / sed / rg / ugrep) とサブコマンドが決まらない git → deny
+_t47c=("awk 'BEGIN{system(\"git checkout -b y\")}'" "sed -n '1e git checkout -b y' README" \
+       "rg --pre 'git checkout -b y' x ." "ugrep --filter='*:git checkout -b y' x" \
+       "git \$SUB -b y" "git \"\$SUB\" -b y" "git \${SUB} -b y" "S=checkout; git \$S -b y" "git ch\$X -b y" \
+       "git -C . \$SUB -b y" "git -c \$K co -b y")
+# 差し戻し 3 の 3 の deny のまま側: 場所を変える語の置換・変数・pushd / cd -・; でつなぐ・source <他>・GIT_* の代入・
+# 書き出し・展開されるヒアドキュメント・置換の中の破壊的 git・source が cd の直後でない
+_t47d=("cd \"\$(echo $_T46_W)\" && git commit -m m" "cd $_T46_W && pushd . && git commit -m m"
+       "cd $_T46_W && cd - && git commit -m m" "cd $_T46_W && git --git-dir=\$(echo .git) commit -m m"
+       "cd $_T46_W && GIT_DIR=\$(echo .git) git commit -m m" "cd $_T46_W && git -C \"\$(pwd)\" commit -m m"
+       "cd $_T46_W; source .crewvia-env; git commit -m m" "cd $_T46_W && source other.sh && git commit -m m"
+       "cd $_T46_W && export GIT_DIR=.git && git commit -m m" "cd $_T46_W && GIT_WORK_TREE=. git commit -m m"
+       "cd $_T46_W && export CDPATH=/ && git commit -m m"
+       "cd $_T46_W && echo x > .git && git commit -m m" "cd $_T46_W && git commit -m \"\$(git checkout -b z)\""
+       "cd $_T46_W && git commit -F - <<EOF
+\$(git checkout -b z)
+EOF"
+       "cd $_T46_W && git status && source .crewvia-env && git commit -m m"
+       "cd $_T46_W && source .crewvia-env; git commit -m m" "cd $_T46_W && bash -c 'git commit -m m'")
+for c in "${_t47c[@]}" "${_t47d[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# 差し戻し 3 の 3 (不変条件 2): && で worktree に入り、間の段が cwd を動かさない形は OK のまま
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t47_ok_for() { # <W の書き方>
+  local w="$1"
+  _t47ok=("cd $w && source .crewvia-env && git add -A && git commit -m m && git push"
+          "cd $w && . .crewvia-env && git commit -m m"
+          "cd $w && source .crewvia-env && cd scripts && git commit -m m"
+          "cd $w && git commit -m \"\$(cat <<'EOF'
+fix (P2: git checkout) \`x\` \$Y
+EOF
+)\""
+          "cd $w && git add . && git commit -m \"\$(cat <<'EOF'
+msg
+
+Co-Authored-By: a <b@c>
+EOF
+)\" && git push"
+          "cd $w && git commit -F - <<'EOF'
+msg git checkout \$X \`y\`
+EOF"
+          "cd $w && export X=1 && git commit -m m" "cd $w && export X=1 && export Y=2 && git add . && git commit -m m && git push"
+          "cd $w && git checkout -b \"task/\$CREWVIA_TASK_ID\"" "cd $w && cd scripts && git checkout -b \"task/\$CREWVIA_TASK_ID\""
+          "cd $w && gh pr create --title t --body \"fix: git checkout handling\""
+          "cd $w && git push -u origin HEAD && gh pr create --title t --body \"git reset --hard \$X\"")
+}
+for pair in "$FAKE_TARGET|$_T46_W" "$FAKE_TARGET/scripts|$_T46_W" "$FAKE_TARGET|$_T46_REL"; do
+  d=${pair%%|*}; _t47_ok_for "${pair#*|}"
+  for c in "${_t47ok[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# .crewvia-env が plan.sh pull の書く形 (export CREWVIA_*= の行だけ) でなければ source を cwd を動かさない段とみなさない
+for body in "cd /\n" "export CREWVIA_X=\$(pwd)\n" "export GIT_DIR=x\n"; do
+  printf "$body" > "$_CWD_WT/.crewvia-env"
+  STDOUT=$(_run_cwd "cd $_T46_W && source .crewvia-env && git commit -m m" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=T: .crewvia-env=[$body]: cd W && source .crewvia-env && git commit -m m" "$EXIT" "$STDOUT"
+done
+rm -f "$_CWD_WT/.crewvia-env"
+STDOUT=$(_run_cwd "cd $_T46_W && source .crewvia-env && git commit -m m" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "cwd=T: .crewvia-env が無い: cd W && source .crewvia-env && git commit -m m" "$EXIT" "$STDOUT"
 # 規則は出発点が主 checkout のときだけ: cwd=W / W/scripts の包み・置換は今までどおり (文字列判定の答え)
 for c in "env git commit -m m" "bash -c 'git commit -m m'" "git checkout -b \"\$(git rev-parse --short HEAD)\""; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do

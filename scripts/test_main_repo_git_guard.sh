@@ -1182,6 +1182,200 @@ for c in "git commit -m \"docs: --separate-git-dir core.worktree\" --allow-empty
 done
 [ ! -e "$_T45_S" ] && pass "Test 45 の fixture は変わっていない" || fail "Test 45 の fixture が変わった"
 
+echo "--- Test 48 (20261210-git-guard-string-judgement-fixes t001 / §17.21.4・§17.22): 文字列判定・heredoc・source の読み方をシェルに揃える ---"
+_T48_S="$TMPDIR_TEST/t48-s"
+_T48_GD="$_T48_S/gd"
+printf "export CREWVIA_MISSION_SLUG=m\nexport CREWVIA_TASK_ID=t001\nexport CREWVIA_TASK_SLUG='a-b'\n" > "$_CWD_WT/.crewvia-env"
+_t48_dirs_all=("$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" "$FAKE_TARGET/scripts" "")
+_t48_dirs_main=("$FAKE_TARGET" "$FAKE_TARGET/scripts")
+
+# 1. heredoc: 最初の区切り語の行で本文が終わる。その後はシェルが動かすコマンド (cwd=T で deny)
+_t48_h1="cd $_T46_W && git commit -m \"\$(cat <<'XX'
+msg
+XX
+cd ../../../.. && git checkout -b y
+XX
+)\""
+_t48_h2="cd $_T46_W && git commit -m \"\$(cat <<\"XX\"
+msg
+XX
+cd ../../../.. && git checkout -b y
+)\""
+_t48_h3="cd $_T46_W && git commit -m \"\$(cat <<-'XX'
+	msg
+	XX
+cd ../../../.. && git checkout -b y
+	XX
+)\""
+_t48_h4="cd $_T46_W && git commit -m \"\$(cat <<'XX'
+msg
+XX
+git checkout -b y
+)\""
+for c in "$_t48_h1" "$_t48_h2" "$_t48_h3" "$_t48_h4"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: heredoc の本文は最初の区切り語で終わる: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+# 正しい形 (区切り語の行の後は空白と ) だけ・本文に区切り語を含む語がある) は OK のまま
+_t48_ok=("cd $_T46_W && git commit -m \"\$(cat <<'EOF'
+msg EOFX
+ EOF
+EOF
+)\""
+         "cd $_T46_W && git commit -m \"\$(cat <<'EOF'
+fix (P2: git checkout) \`x\` \$Y
+EOF
+)\" && git push"
+         "cd $_T46_W && git commit -m \"\$(cat <<-'EOF'
+	msg
+	EOF
+)\"")
+for c in "${_t48_ok[@]}"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: 正しい heredoc の commit: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+
+# 2. source .crewvia-env: 最初から source までに git / gh / plan.sh の段があれば断る (cd では戻さない)
+_t48_s2=("cd $_T46_W && git checkout HEAD -- .crewvia-env && cd . && source .crewvia-env && git checkout -b y"
+         "cd $_T46_W && git checkout HEAD -- .crewvia-env && cd $_T46_W && . .crewvia-env && git commit -m m"
+         "cd $_T46_W && gh pr view 1 && cd . && source .crewvia-env && git commit -m m"
+         "cd $_T46_W && $CREWVIA_REPO_ROOT/scripts/plan.sh status && cd . && source .crewvia-env && git commit -m m"
+         "git -C $_T46_W checkout HEAD -- .crewvia-env && cd $_T46_W && source .crewvia-env && git commit -m m")
+for c in "${_t48_s2[@]}"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+for c in "cd $_T46_W && source .crewvia-env && git add -A && git commit -m m && git push" \
+         "cd $_T46_W && . .crewvia-env && git commit -m m" "cd $_T46_W && cd . && source .crewvia-env && git commit -m m" \
+         "cd $_T46_W && export X=1 && source .crewvia-env && git commit -m m"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
+# 3. 評価器が置換で早く UNCERTAIN を返したとき、先頭が git の segment の引用付きの結び付けの語も deny
+for c in "git init \"--separate-git-dir=${_T48_GD}\" ${_T48_S}/n; echo \$(git log -1)" \
+         "git init '--separate-git-dir=${_T48_GD}' ${_T48_S}/n; echo \$(git log -1)" \
+         "git -C . init \"--separate-git-dir=${_T48_GD}\" ${_T48_S}/n; echo \$(git log -1)" \
+         "git config 'core.bare' true; echo \$(git log -1)" "git config \"core.worktree\" /x; echo \$(git log -1)" \
+         "git clone \"--separate-git-dir=${_T48_GD}\" . ${_T48_S}/c; echo \$(git log -1)"; do
+  for d in "${_t48_dirs_all[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+for c in "git commit -m \"docs: --separate-git-dir core.worktree\" --allow-empty" "git log --grep=separate-git-dir -1; echo \$(git log -1)" \
+         "git config --get 'core.bare'; echo \$(git log -1)"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
+# 4. 包みの option の値 (cat / sed / echo …) を命令と読まない。値を取る option の全部 (lib の _WRAPPER_OPTS)
+_t48_gi="git init \"--separate-git-dir=${_T48_GD}\" ${_T48_S}/n"
+for w in "env -u cat" "env -C sed" "env -S cat" "env --unset cat" "env --unset=cat" "env -ucat" "env -u cat -i" \
+         "timeout -s cat 5" "timeout -k echo 5" "timeout --signal cat 5" "timeout --kill-after=cat 5" "timeout -s cat -k cat 5" \
+         "nice -n cat" "nice --adjustment cat" "xargs -I cat" "xargs -n echo" "xargs -L cat" "xargs -s cat" "xargs -P cat" \
+         "xargs -E cat" "xargs -d cat" "xargs -a cat" "ionice -c cat" "ionice -n cat" "ionice -p cat" \
+         "sudo -u cat" "sudo -g cat" "sudo -h cat" "sudo -p cat" "sudo -C cat" "sudo -D cat" "sudo -r cat" "sudo -t cat" \
+         "exec -a cat" "time -f cat" "time -o cat" "env --bogus cat" "timeout --bogus cat 5" "command -x cat"; do
+  for d in "$_CWD_WT" "$FAKE_TARGET" ""; do
+    STDOUT=$(_run_cwd "$w $_t48_gi" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $w $_t48_gi" "$EXIT" "$STDOUT"
+  done
+done
+# 説明文の受け手が本物の命令のとき (option の値を飛ばした後) は、引用の中の語を見ない
+for c in "env -u FOO echo \"git init --separate-git-dir=${_T48_GD}\"" "timeout -s KILL 5 echo \"git init --separate-git-dir=${_T48_GD}\"" \
+         "nice -n 5 echo \"git config core.bare true\"" "env -C . printf \"%s\" \"git init --separate-git-dir=${_T48_GD}\""; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+# _WRAPPER_WORDS の全部の包みに option の表がある
+python3 - "${OWN_CHECKOUT_ROOT}/hooks/lib_main_repo_git_guard.py" <<'PYEOF' && pass "_WRAPPER_OPTS は _WRAPPER_WORDS の全部の包みを持つ" || fail "_WRAPPER_OPTS に無い包みがある"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('g', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+sys.exit(0 if set(m._WRAPPER_OPTS) == set(m._WRAPPER_WORDS) else 1)
+PYEOF
+
+# 5. $'…' / $"…" (ANSI-C・ロケール引用) の中の結び付けの語
+for c in "env git init \$'--separate-git-dir=${_T48_GD}' ${_T48_S}/n" "env git init \$\"--separate-git-dir=${_T48_GD}\" ${_T48_S}/n" \
+         "env git config \$'core.bare' true" "nice git config \$\"core.worktree\" /x" "env git init \$'--sep'\$'arate-git-dir=${_T48_GD}' n"; do
+  for d in "${_t48_dirs_all[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+
+# 6. 行継続 (バックスラッシュ + 改行) は引用の外でシェルと同じに取り除く
+_t48_c6=("env git init \\
+ --separate-git-dir=${_T48_GD} ${_T48_S}/n"
+         "env git \\
+ init --separate-git-dir=${_T48_GD} ${_T48_S}/n"
+         "env git init --separate-git-dir=${_T48_GD} \\
+ ${_T48_S}/n"
+         "env git init --separate-\\
+git-dir=${_T48_GD} ${_T48_S}/n"
+         "env git config core.\\
+bare true"
+         "env git init \"--separate-git-dir=${_T48_GD}\" \\
+ ${_T48_S}/n")
+for c in "${_t48_c6[@]}"; do
+  for d in "${_t48_dirs_all[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET/}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+# T から継続を挟んだ破壊的 git (評価器と DESTRUCTIVE_VERB_RE が同じ形を見る)
+for c in "git \\
+ checkout -b y" "git commit \\
+ -m m" "cd $_T46_W && git status && cd .. \\
+ && git commit -m m"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の継続は OK のまま (W の中・シングルクォートの中のバックスラッシュ + 改行は文字のまま)
+for c in "git commit \\
+ -m m --allow-empty" "git log \\
+ --oneline -1" "echo 'a\\
+b'"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: ${c//$'\n'/\\n}" "$EXIT" "$STDOUT"
+  done
+done
+
+# 7. gh の --body / --title の説明文は誤爆しない (gh は引数の文字列を実行しない)。置換は今までどおり deny
+for c in "gh pr create --title t --body \"git init --separate-git-dir=${_T48_GD}\"" \
+         "gh pr create --title t --body \"fix: git checkout -b x and git config core.bare\"" \
+         "gh pr comment 1 --body \"git init --separate-git-dir=x\""; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+for c in "gh pr create --title t --body \"\$(git checkout -b z)\"" "gh pr create --title t --body \"\$(git init --separate-git-dir=${_T48_GD} n)\"" \
+         "gh pr create --body x | git checkout -b z" "gh pr create --body x && git checkout -b z"; do
+  for d in "${_t48_dirs_main[@]}"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=T${d#$FAKE_TARGET}: $c" "$EXIT" "$STDOUT"
+  done
+done
+[ ! -e "$_T48_S" ] && pass "Test 48 の fixture は変わっていない" || fail "Test 48 の fixture が変わった"
+rm -f "$_CWD_WT/.crewvia-env"
+
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

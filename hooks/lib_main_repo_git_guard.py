@@ -1119,11 +1119,14 @@ def _has_unruled_subst(word, with_cat_heredoc):
 
 
 def _git_substs_are_data(words, cur, anchors):
-    """#482 (§17.23.4): 素の git segment (置換を含む) を「評価器が追えない segment」として扱わなくてよいか。評価器は置換が
+    """#482 (§17.23.6): 素の git segment (置換を含む) を「評価器が追えない segment」として扱わなくてよいか。評価器は置換が
     あると UNCERTAIN を返し位置も -C も追わないので、ここで次の全部を確かめる (どれか欠けたら False = 従来どおり)。
     - サブコマンドまでの語は `git <サブコマンド>` だけ (-C / --git-dir / --work-tree / -c が無い・サブコマンドも置換でない)
     - 置換はサブコマンドより後ろの引数の値 (`commit -m "$(cat <<'EOF' …)"`・`-m "$(git log -1 --format=%s)"`) だけで、
-      読み取りだけの git の置換か引用された区切り語の cat ヒアドキュメントだけ (置換の中身は _nested_deny が別に評価する)
+      読み取りだけの git の置換か引用された区切り語の cat ヒアドキュメントだけ。読み取りだけの git の置換の中身は
+      _nested_deny が別に評価する。cat ヒアドキュメントの本文は引数の値 (データ) なので評価しない (_nested_deny も
+      _subst_bodies で読み飛ばす)。本文が命令になる位置 (bash -c / eval の中身・命令の位置・git の exec 系の値) は
+      _string_exec_danger が _expand_rule_substs で本文に置き換えて見る (§17.23.7)
     - git の動く位置 (cur) が主 checkout でない (決まらない = 素の `cd $UNKNOWN && git commit` と同じ OK)"""
     if cur is not None and _in_main_checkout(cur, anchors):
         return False
@@ -1573,7 +1576,10 @@ _HEREDOC_OP_RE = re.compile(r'(?<!<)<<(?!<)')
 
 def _inert_text_segment(head, texts, sep, readonly_substs_ok=False):
     """説明文の受け手 (_TEXT_ONLY_HEADS から _EXEC_CAPABLE_TEXT_HEADS を除いたものと plan.sh) が、出力をパイプに流さず・
-    ファイルに書かず・置換を含まない segment か (git の語は文字として出るだけ)。§17.22 と §17.23 が共有する 1 か所。"""
+    ファイルに書かず・置換を含まない segment か (git の語は文字として出るだけ)。§17.22 と §17.23 が共有する 1 か所。
+    readonly_substs_ok (#482。§17.23 の _departure_deny / _may_return_to_main からだけ True): 読み取りだけの git の置換
+    (_READONLY_GIT_SUBST_RE。--output を含むものは数える) は「置換を含む」に数えない。§17.22 (出発点が主 checkout) は
+    False のまま (b4110c4 で DENY の形を OK にしない)。"""
     text_only = (head in _TEXT_ONLY_HEADS and head not in _EXEC_CAPABLE_TEXT_HEADS) or head.endswith('scripts/plan.sh')
     writes = any('>' in w and not _PLAIN_REDIRECT_RE.fullmatch(w) for w in texts)
     has_subst = any(_has_unruled_subst(w, False) if readonly_substs_ok else ('$(' in w or '`' in w) for w in texts)
@@ -1915,6 +1921,130 @@ def _subst_bodies(text):
     return out
 
 
+def _rule_heredoc_body(m):
+    """_RULE_SAFE_SUBST_RE の 1 回の一致が引用された区切り語の cat ヒアドキュメントなら、その本文 (それ以外は None)。"""
+    delim = m.group('delim')
+    if not delim:
+        return None
+    s = m.group(0)
+    body = []
+    for ln in s[s.index('\n') + 1:].split('\n'):
+        if (ln.lstrip('\t') if m.group('dash') else ln) == delim:
+            break
+        body.append(ln)
+    return '\n'.join(body)
+
+
+def _expand_rule_substs(text):
+    """#481 (§17.23.6): 実行される位置 (bash -c / eval の中身・命令の位置・git が引数をシェルで実行するサブコマンドの値) では、
+    引用された区切り語の cat ヒアドキュメントの置換は「出力がデータになる」のではなく出力が命令になる。その置換を本文に置き換えた
+    文字列を返す (本文は引用されているので展開されない = そのまま実行される文字列)。読み取りだけの git の置換はそのまま。"""
+    out, i = [], 0
+    for m in _RULE_SAFE_SUBST_RE.finditer(text):
+        body = _rule_heredoc_body(m)
+        if body is None:
+            continue
+        out.append(text[i:m.start()])
+        out.append(body)
+        i = m.end()
+    out.append(text[i:])
+    return ''.join(out)
+
+
+def _word_probes(w, probe_vars):
+    """#480: 語が git dir を問い合わせる置換か、問い合わせの値を入れた変数 (probe_vars) の参照を含むか。"""
+    if _GIT_DIR_PROBE_RE.search(w):
+        return True
+    return any(re.search(r'\$(?:\{' + re.escape(n) + r'(?![A-Za-z0-9_])|' + re.escape(n) + r'(?![A-Za-z0-9_]))', w)
+               for n in probe_vars)
+
+
+def _probe_in_git_target(words, probe_vars):
+    """#480: git の -C / --git-dir / --work-tree の行き先に、問い合わせの変数の参照があるか。"""
+    for i, (w, _ok) in enumerate(words):
+        if w in ('-C', '--git-dir', '--work-tree'):
+            if i + 1 < len(words) and _word_probes(words[i + 1][0], probe_vars):
+                return True
+        elif (w.startswith('--git-dir=') or w.startswith('--work-tree=')) and _word_probes(w.split('=', 1)[1], probe_vars):
+            return True
+    return False
+
+
+_FILTER_OPT_RE = re.compile(r'--(?:setup|env-filter|tree-filter|index-filter|parent-filter|msg-filter|commit-filter|'
+                            r'tag-name-filter)(?:=(.*))?$', re.S)
+_ALIAS_SHELL_RE = re.compile(r'alias\.[^=]+=!(.*)$', re.S | re.I)
+
+
+def _git_exec_values(args):
+    """#481 (§17.23.6): `git …` (args = git の後ろの語) が、引数の値をシェルで実行するサブコマンド・オプションの値の文字列。
+    rebase -x / --exec・bisect run・submodule foreach・filter-branch の各 filter・`-c alias.*=!…`。無ければ空。"""
+    call = _git_effective_dir(args, None)
+    out = []
+    n_pre = len(args) - len(call.rest_words) - (1 if call.sub else 0)
+    for i in range(max(n_pre, 0)):
+        if args[i][0] == '-c' and i + 1 < len(args):
+            m = _ALIAS_SHELL_RE.match(args[i + 1][0])
+            if m:
+                out.append(m.group(1))
+    rest = call.rest
+    if call.sub == 'rebase':
+        for i, r in enumerate(rest):
+            if r == '--exec' or re.fullmatch(r'-[A-Za-z]*x', r):
+                if i + 1 < len(rest):
+                    out.append(rest[i + 1])
+            elif r.startswith('--exec='):
+                out.append(r[len('--exec='):])
+            elif r.startswith('-x') and len(r) > 2:
+                out.append(r[2:])
+    elif call.sub == 'bisect' and rest[:1] == ['run'] and rest[1:]:
+        out.append(' '.join(rest[1:]))
+        out += rest[1:]  # git は語を空白でつないでシェルに渡す。引用で 1 語に書いた形 (`run "cd … && …"`) の語自体も値として見る
+    elif call.sub == 'submodule':
+        j = 0
+        while j < len(rest) and rest[j].startswith('-'):
+            j += 1
+        if rest[j:j + 1] == ['foreach']:
+            j += 1
+            while j < len(rest) and rest[j].startswith('-'):
+                j += 1
+            if rest[j:]:
+                out.append(' '.join(rest[j:]))
+                out += rest[j:]
+    elif call.sub == 'filter-branch':
+        for i, r in enumerate(rest):
+            m = _FILTER_OPT_RE.match(r)
+            if m:
+                if m.group(1) is not None:
+                    out.append(m.group(1))
+                elif i + 1 < len(rest):
+                    out.append(rest[i + 1])
+    return out
+
+
+def _exec_value_danger(text, cur, anchors, known, depth):
+    """#481: 実行される文字列 (git の exec 系の値) が、評価器で DENY になる (主 checkout へ戻る・結び付ける) か。
+    引用された cat ヒアドキュメントの置換は本文に置き換えてから通す。bash -c の中身と同じ _departure_deny(force) を使う。"""
+    return depth < _NESTED_MAX_DEPTH and _departure_deny(_expand_rule_substs(text), anchors, known, cur or '', depth + 1, True)
+
+
+def _exec_values_deny(command, anchors, known, cwd, depth=0):
+    """#481: 出発点が linked worktree のとき、評価器が OK を言った形も含め、git の exec 系の値が危険か
+    (`git rebase --exec "cd ../../../.. && …"` は評価器からは W の中の git 1 つに見える)。git が動く位置が決まらなければ
+    出発点 (cwd) から評価する (相対の cd は決まらない位置から解かない = 出発点の側に倒す)。"""
+    lk = _local_known(command, known)
+    parsed = _tokenize(command, lk)
+    if not parsed.ok:
+        return False
+    for words, _sep, cur in _walk_segments(parsed, cwd):
+        sc = _seg_command(words)
+        if sc is None or sc[0] != 'git':
+            continue
+        for v in _git_exec_values(sc[1]):
+            if _exec_value_danger(v, cur or cwd, anchors, lk, depth):
+                return True
+    return False
+
+
 _TEXT_PUNCT_RE = re.compile(r'[(){}\[\]"\'`;|&<>]')
 
 
@@ -1952,11 +2082,14 @@ def _may_return_to_main(parsed, anchors, cwd):
     """§17.23 B (i): 出発点から主 checkout へ戻りうる語があるか (行き先が主 checkout か決まらない cd / pushd / -C /
     --git-dir / --work-tree / GIT_*=)。W の中に留まる相対 (`cd scripts` `cd ..` from W/scripts) は戻りではない。"""
     env_targets = []  # 差し戻し 1 の 3: export / 代入だけの segment で設定した GIT_* の (値, 解決済み, 設定した位置)
-    probed = False  # 差し戻し 1 の 5 (a): 直前の cd の行き先が git dir を問い合わせる置換だった
+    probed = False  # 差し戻し 1 の 5 (a): 直前の cd の行き先が git dir を問い合わせる置換だった (#480: 絶対パスで決まる cd まで続く)
+    probe_vars = set()  # #480: 値が git dir の問い合わせの置換 (または問い合わせの変数) の変数名
     for words, sep, cur in _walk_segments(parsed, cwd):
         k = _seg_head_index(words)
         if k >= len(words) or words[k][0] in _DECLARE_HEADS:
-            env_targets += [(v, ok, cur) for name, v, ok in _assignments(words) if name in _GIT_ENV_NAMES]
+            asg = _assignments(words)
+            env_targets += [(v, ok, cur) for name, v, ok in asg if name in _GIT_ENV_NAMES]
+            probe_vars |= {name for name, v, _ok in asg if _word_probes(v, probe_vars)}
             continue
         sc = _seg_command(words)
         if sc is None:
@@ -1966,7 +2099,14 @@ def _may_return_to_main(parsed, anchors, cwd):
             # 差し戻し 1 の 5 (a): 行き先が git dir を問い合わせる置換 (`cd "$(git rev-parse --git-common-dir)/.."`) は
             # 主 checkout へ戻るとみなす。素の cd は評価器が追う (位置が決まらなければ後ろの git 側で UNCERTAIN)
             # (後ろの segment は主 checkout とみなす。破壊的 git が後ろにあるときだけ DENY = 読み取りの git status は OK)
-            probed = any(_GIT_DIR_PROBE_RE.search(w) for w, _ in args)
+            # #480: 問い合わせの cd の後の位置は「主 checkout か決まらない」まま。次の相対の cd (`cd ..` / `cd scripts`) や
+            # 決まらない cd では解かない。印を下ろすのは、絶対パスで決まる cd (`$` を含まない `/…`) が来たときだけ。
+            # 値が問い合わせの置換の変数 (`X=$(git rev-parse --git-common-dir) && cd "$X/.."`) も問い合わせと同じ扱い
+            pos = [a for a in args if not (a[0].startswith('-') and a[0] != '-')]
+            if any(_word_probes(w, probe_vars) for w, _ in args):
+                probed = True
+            elif pos and pos[0][1] and pos[0][0].startswith('/') and '$' not in pos[0][0] and '`' not in pos[0][0]:
+                probed = False
             continue
         if head == 'popd' or _inert_text_segment(words[kk][0], [w for w, _ in words[kk:]], sep):
             continue  # echo "git checkout …" 等の説明文は git を動かさない (§17.22 と同じ 1 か所で決める)
@@ -1974,6 +2114,8 @@ def _may_return_to_main(parsed, anchors, cwd):
         destructive = bool(DESTRUCTIVE_VERB_RE.search(seg_text))
         if destructive and probed:
             return True
+        if destructive and probe_vars and _probe_in_git_target(words[kk:], probe_vars):
+            return True  # #480: git -C "$X/.." (X = git dir の問い合わせの値) は cd と同じ扱い
         if destructive and any(_target_may_be_main(v, ok, c, anchors) or _target_may_be_main(v, ok, cur, anchors)
                                for v, ok, c in env_targets):
             return True  # export した GIT_DIR 等は後ろの git 全部に効く (git が動く位置でも、設定した位置でも見る)
@@ -2029,6 +2171,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         return depth < _NESTED_MAX_DEPTH and _departure_deny(text, anchors, known, cur or '', depth + 1, True)
 
     prior = []  # (words, sep)
+    prior_cur = []  # prior の各 segment の位置
     written = {}  # 書いたファイル (realpath) -> それまでの segment の文字列 (本文・here-string を含む)
     for words, sep, cur in _walk_segments(parsed, cwd):
         sc = _seg_command(words)
@@ -2044,6 +2187,12 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 p = _abs(t, cur) if t else None
                 if p:
                     written[p] = so_far + '\n' + seg_full
+        k0 = _seg_head_index(words)
+        if k0 < len(words) and words[k0][0].startswith('$(cat'):
+            # #481: 命令の位置の引用された cat ヒアドキュメントの置換は、本文がそのまま命令として実行される
+            body = _expand_rule_substs(words[k0][0])
+            if body != words[k0][0] and payload_danger(body, cur):
+                return True
         if sc is not None:
             head, args, _k = sc
             if head == 'tee':
@@ -2051,15 +2200,27 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     p = _abs(t, cur) if ok else None
                     if p:
                         written[p] = so_far + '\n' + seg_full
-            ops = [o for o in _operands(args) if o[0] not in herestrings]
+            ops, in_files, all_ops = [], [], [o for o in _operands(args) if o[0] not in herestrings]
+            i = 0
+            while i < len(all_ops):  # #481: `bash < f` の < f は実行するファイルの指定 (引数ではない)
+                w, ok = all_ops[i]
+                if w == '<' and i + 1 < len(all_ops):
+                    in_files.append(all_ops[i + 1]); i += 2
+                elif w.startswith('<') and not w.startswith('<<') and len(w) > 1:
+                    in_files.append((w[1:], ok)); i += 1
+                else:
+                    ops.append(all_ops[i]); i += 1
+            if head == 'git' and depth < _NESTED_MAX_DEPTH:
+                if any(_exec_value_danger(v, cur or cwd, anchors, known, depth) for v in _git_exec_values(args)):
+                    return True
             if head in _SHELL_HEADS:
                 payload = None
                 if head == 'eval':
-                    payload = ' '.join(w for w, _ in args)
+                    payload = _expand_rule_substs(' '.join(w for w, _ in args))
                 elif head not in ('source', '.'):
                     for i, (w, _ok) in enumerate(args):
                         if w.startswith('-') and not w.startswith('--') and 'c' in w and i + 1 < len(args):
-                            payload = args[i + 1][0]
+                            payload = _expand_rule_substs(args[i + 1][0])
                             break
                 if payload is not None:
                     if depth < _NESTED_MAX_DEPTH and _departure_deny(payload, anchors, known, cur or '', depth + 1, True):
@@ -2072,10 +2233,15 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 else:
                     # 標準入力から実行 (パイプ・ヒアドキュメント・here-string)
                     chain = []
+                    read_paths = [_abs(f, cur) for f, fok in in_files if fok]  # #481: bash < f
                     j = len(prior)
                     while j > 0 and prior[j - 1][1] == '|':
                         j -= 1
                         chain.append('\n'.join([' '.join(x for x, _ in prior[j][0])] + extras(prior[j][0])))
+                        # #481: `cat f | bash` の f。同じコマンドで書いたファイルを読むなら、書いた側の文字列を中身として見る
+                        read_paths += [_abs(t, prior_cur[j]) for t, tok in _operands(prior[j][0][1:]) if tok]
+                    if any(p and p in written and _text_danger(written[p]) for p in read_paths):
+                        return True
                     if _text_danger('\n'.join(chain)) or _text_danger(seg_text):
                         return True
                     if any(payload_danger(t, cur) for t in ext):
@@ -2094,6 +2260,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                         and string_binds_git_dir(_TEXT_PUNCT_RE.sub(' ', seg_text)):
                     return True
         prior.append((words, sep))
+        prior_cur.append(cur)
     return False
 
 
@@ -2119,22 +2286,25 @@ def _nested_deny(parsed, anchors, known, cwd, depth):
     return False
 
 
-_LEADING_TOPLEVEL_CD_RE = re.compile(r'^([ \t]*cd[ \t]+)"?\$\(git rev-parse --show-toplevel\)"?(?=[ \t]*(?:&&|;|\n|$))')
+_LEADING_TOPLEVEL_CD_RE = re.compile(
+    r'^([ \t]*cd[ \t]+)"?\$\(git rev-parse --show-toplevel\)(?P<suffix>(?:/[A-Za-z0-9_.\-]*)*)"?(?=[ \t]*(?:&&|;|\n|$))')
 
 
-def _resolve_leading_toplevel(command, cwd, anchors):
+def _resolve_leading_toplevel(command, cwd, anchors, with_suffix=False):
     """差し戻し 1 の 5: 出発点が linked worktree で、先頭の cd の行き先が `$(git rev-parse --show-toplevel)` なら、行き先は
     その worktree の root (出発点から上にたどって最初の .git ファイルの場所)。その path に置き換えた形を返す
     (`cd "$(git rev-parse --show-toplevel)" && git commit -m "$(cat <<'EOF' …)"` を誤爆させない)。DENY を足す判定だけが使う。"""
     m = _LEADING_TOPLEVEL_CD_RE.match(command)
     if not m or not (cwd and os.path.isabs(cwd)):
         return command
+    if m.group('suffix') and not with_suffix:
+        return command  # 後ろに path が続く形は DENY を足す判定 (with_suffix) だけが使う。OK の側へは使わない
     d = os.path.realpath(cwd)
     while d != '/' and not os.path.lexists(d + '/.git'):
         d = os.path.dirname(d)
     if "'" in d or not os.path.isfile(d + '/.git') or not _starts_in_linked_worktree(d, anchors):
         return command
-    return m.group(1) + "'" + d + "'" + command[m.end():]
+    return m.group(1) + "'" + d + m.group('suffix') + "'" + command[m.end():]
 
 
 def _departure_deny(command, anchors, known, cwd, depth=0, force=False):
@@ -2145,6 +2315,10 @@ def _departure_deny(command, anchors, known, cwd, depth=0, force=False):
         return True
     if not force and verdict != UNCERTAIN_:
         return False
+    # #480: show-toplevel を worktree の root に置き換えた形 (後ろに path が続く形も) を評価器に通し、DENY なら DENY
+    with_path = _resolve_leading_toplevel(command, cwd, anchors, True)
+    if with_path != command and evaluate_by_cwd(with_path, anchors, cwd, known) == DENY_:
+        return True
     command = _resolve_leading_toplevel(command, cwd, anchors)
     # 差し戻し 1 の 4・5 (b): 同じコマンドの代入を追った known で、評価器が主 checkout の破壊的 git を見つけるなら DENY
     lk = _local_known(command, known)
@@ -2194,6 +2368,9 @@ def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = ""
         return "DENY"
     verdict = evaluate_by_cwd(command, anchors, cwd, known)
     if verdict == DENY_:
+        return "DENY"
+    # #481: git が引数の値をシェルで実行するサブコマンド (rebase --exec 等) の値は、評価器が OK を言う形でも見る
+    if _starts_in_linked_worktree(cwd, anchors) and _exec_values_deny(command, anchors, known, cwd):
         return "DENY"
     if verdict == OK_:
         return "OK"

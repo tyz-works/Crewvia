@@ -123,6 +123,9 @@ git dir の init・--git-dir=<主 checkout の git dir> と init / worktree / co
 破壊的な動詞の位置は repo と --work-tree の両方を見る。_is_linked_worktree_under は .git ファイルの指し先も見る
 (主 checkout の git dir そのものを指す .git の下は worktree ではない)。行き先を決められないとき (.cwd 無しの相対・
 包み) は文字列判定の string_binds_git_dir が DENY。
+§17.21.3 (#472 P2): その検査は mask_quotes 後の文字列に加え、引用符・バックスラッシュを剥がした文字列 (strip_quote_chars) にも
+当てる (`env git init "--separate-git-dir=x" .` / `nice git config "core.worktree" /x` を DENY)。結び付けの語の検査だけで、
+他の規則の引用の扱いは変えない。評価器が OK を出せる形 (git commit -m "… --separate-git-dir …") は評価器の答えのまま。
 
 使い方: python3 lib_main_repo_git_guard.py "<command>" "<main_repo_abs_path>"
   stdout に "DENY" または "OK" を1行出力する。
@@ -230,6 +233,49 @@ def mask_quotes(command: str) -> str:
         else:
             i += 1
     return ''.join(out)
+
+
+def strip_quote_chars(command: str) -> str:
+    """引用符 (' \") とバックスラッシュを取り除く (中身は残す)。シェルが語をつなぎ直した後の形に近づける。"""
+    return re.sub(r'[\'"\\]', '', command)
+
+
+# 語を実行せず文字として扱うだけの先頭の語 (echo "… --separate-git-dir=x" 等)。包みとみなさない
+_TEXT_ONLY_HEADS = frozenset({'echo', 'printf', 'cat', 'grep', 'egrep', 'fgrep', 'rg', 'ugrep', 'less', 'man', 'head',
+                              'tail', 'wc', 'sed', 'awk', 'diff', 'test', '[', '[[', 'tee', 'type', 'which', 'file'})
+
+
+_WRAPPER_WORDS = frozenset({'env', 'nice', 'command', 'builtin', 'exec', 'time', 'timeout', 'nohup', 'sudo', 'xargs', 'ionice'})
+
+
+def string_binds_git_dir_unquoted(command: str) -> bool:
+    """引用符・バックスラッシュを剥がした形で結び付けの語を探す (§17.21.3)。
+
+    包み (`env git …` 等。git の前に代入以外の語がある segment) は segment 全体を string_binds_git_dir に当てる。
+    git が先頭の segment は、評価器が init / clone / config の語を引用の中身まで見て確かめるので、ここでは
+    sub (最初の `-` で始まらない語) より前の語 (`git "--separate-git-dir=x" init`) だけを見る。sub より後ろの語は
+    引数の値 (`git commit -m "… --separate-git-dir …"`・`git log --grep=…`) なので見ない。
+    """
+    for seg in _SEGMENT_SPLIT_RE.split(strip_quote_chars(command)):
+        words = seg.split()
+        gi = next((i for i, w in enumerate(words) if w == 'git' or w.endswith('/git')), None)
+        if gi is None:
+            continue
+        pre = [w for w in words[:gi] if not _ASSIGN_RE.match(w)]
+        if pre:
+            real = next((w for w in pre if w not in _WRAPPER_WORDS and not w.startswith('-') and not w.isdigit()), None)
+            if real in _TEXT_ONLY_HEADS:
+                continue  # echo "…" 等: git の語は文字として出るだけ (誤爆させない)
+            if string_binds_git_dir(seg):
+                return True
+            continue
+        for w in words[gi + 1:]:
+            if not w.startswith('-'):
+                break
+            key = w.split('=', 1)[0]
+            if len(key) >= 4 and key.startswith('--') and _SEPARATE_GIT_DIR.startswith(key):
+                return True
+    return False
 
 
 def has_main_repo_reference(command: str, repo_abs: str, target_dir: str = "") -> bool:
@@ -1181,8 +1227,11 @@ def _decide_by_string(command: str, repo_abs: str, target_dir: str = "") -> str:
     else:
         check_cmd = mask_quotes(command)
 
-    # §17.21: 主 checkout の git dir を結び付けうる git は、参照の有無に関わらず拒否 (評価器が決められなかったときだけここに来る)
-    if string_binds_git_dir(check_cmd):
+    # §17.21: 主 checkout の git dir を結び付けうる git は、参照の有無に関わらず拒否 (評価器が決められなかったときだけここに来る)。
+    # §17.21.3 (#472 P2): 結び付けの語の検査だけは、引用符とバックスラッシュを「剥がした」文字列にも当てる
+    # (mask_quotes は引用の中身を消すので `env git init "--separate-git-dir=x" .` の語が見えない)。
+    # 他の規則 (DESTRUCTIVE_VERB_RE・参照の検査) の引用の扱いは変えない。
+    if string_binds_git_dir(check_cmd) or string_binds_git_dir_unquoted(command):
         return "DENY"
     if not has_main_repo_reference(check_cmd, repo_abs, target_dir):
         return "OK"

@@ -996,6 +996,29 @@ for c in "git init ${_T44_S}/x" "git init --bare ${_T44_S}/x.git" "git clone htt
   done
 done
 
+echo "--- Test 45 (#472 P2): 包み + 引用/バックスラッシュの中の結び付けの語は deny (文字列判定は引用を剥がして見る) ---"
+_T45_S="$TMPDIR_TEST/t45-s"
+for w in "env" "nice" "command env" "exec env" "time env" "timeout 5" "nohup" "FOO=1 env" "env -i"; do
+  for c in "$w git init \"--separate-git-dir=${_T45_S}/gd\" ." "$w git init '--separate-git-dir=${_T45_S}/gd' ." \
+           "$w git init --separate\\-git-dir=${_T45_S}/gd ." "$w git clone '--separate-git-dir' ${_T45_S}/gd . ${_T45_S}/c" \
+           "$w git config \"core.worktree\" /x" "$w git config 'core.bare' true" "$w git config core.work\\tree /x"; do
+    for d in "$_CWD_WT" "$_CWD_WT/scripts" "$FAKE_TARGET" ""; do
+      STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+      _assert_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+    done
+  done
+done
+# 評価器が OK を出せる形 (語が値として出るだけ) は評価器の答えのまま
+for c in "git commit -m \"docs: --separate-git-dir core.worktree\" --allow-empty" "git log --grep=separate-git-dir -1" \
+         "git log --grep 'core.worktree' -1" "git worktree add --detach ${_T45_S}/pr && cd ${_T45_S}/pr && git log -1" \
+         "git config --get 'core.worktree'" "git init ${_T45_S}/x"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET/}: $c" "$EXIT" "$STDOUT"
+  done
+done
+[ ! -e "$_T45_S" ] && pass "Test 45 の fixture は変わっていない" || fail "Test 45 の fixture が変わった"
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

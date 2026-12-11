@@ -943,6 +943,7 @@ def _git_effective_dir(words, cur, aliases=None):
     call.rest = [x[0] for x in call.rest_words]
     call.git_dir, call.work_tree = git_dir, work_tree
     call.sub_ok = words[i][1] if i < len(words) else True
+    call.local_aliases = local_aliases
     _expand_alias(call, local_aliases, aliases)
     call.base = None if unresolved else eff
     if gd_unresolved:
@@ -991,8 +992,9 @@ def _expand_alias(call, local_aliases, aliases):
             call.xsub = '!'
             break
         if shell:
-            # `!<shell の文字列>`: 破壊的 git の語・結び付けの語があれば破壊的がありうる (主 checkout へ戻る語は §17.23 が見る)
-            call.alias_danger = call.alias_danger or _text_danger(words[0])
+            # `!<shell の文字列>`: 中身を _shell_value_may_destroy (shell の値を読む 1 か所) で見る。主 checkout へ戻る語・
+            # 結び付けの語は、定義の値として _alias_defs_deny が出発点ごとに見る (-c / git config / gh alias set 共通)
+            call.alias_danger = call.alias_danger or _shell_value_may_destroy(words[0])
             call.xsub = '!'
             call.alias_shell = words[0]
             break
@@ -1013,6 +1015,7 @@ class _GitCall:
     xrest_words = ()
     alias_danger = False
     alias_shell = ''
+    local_aliases = {}
     rest = ()
     rest_words = ()
     base = None
@@ -1506,9 +1509,30 @@ def _is_destructive(sub, rest):
     if sub == 'worktree' and rest and rest[0] == 'add':
         return True
     # #489 (§17.24): git subtree の pull / merge / add は作業ツリーを動かす。split は --rejoin を伴うときだけ merge する
-    if sub == 'subtree' and rest and (rest[0] in ('pull', 'merge', 'add') or (rest[0] == 'split' and '--rejoin' in rest)):
-        return True
+    # 差し戻し 1 (P2-3): verb はオプション (と -P / --prefix 等の値) を飛ばした最初の位置引数 (git-subtree は rev-parse --parseopt
+    # でオプションを並べ替えるので `git subtree -P a pull o m` も有効)
+    if sub == 'subtree':
+        verb = _subtree_verb(rest)
+        if verb in ('pull', 'merge', 'add') or (verb == 'split' and '--rejoin' in rest):
+            return True
     return False
+
+
+# git-subtree の OPTS_SPEC のうち値を取るもの (`-P a` / `--prefix a` の形で値が次の語になる)
+_SUBTREE_VALUE_OPTS = frozenset({'-P', '--prefix', '-m', '--message', '--onto', '-b', '--branch', '--annotate'})
+
+
+def _subtree_verb(rest):
+    """§17.24 (#489 差し戻し 1 の P2-3): `git subtree` の verb = オプションと値を飛ばした最初の位置引数。無ければ ''。"""
+    i = 0
+    while i < len(rest):
+        r = rest[i]
+        if r == '--':
+            return rest[i + 1] if i + 1 < len(rest) else ''
+        if not r.startswith('-') or r == '-':
+            return r
+        i += 2 if r in _SUBTREE_VALUE_OPTS else 1
+    return ''
 
 
 # #489 (§17.24): git 本体のサブコマンド (git --list-cmds=main の集合 + 付属の補助)。alias は組み込みの名前を上書きできない
@@ -2584,25 +2608,59 @@ def _alias_deny(command, anchors, known, cwd):
 
 
 def _alias_def_payloads(parsed):
-    """§17.24 (#478 項目 6): alias の定義が実行する文字列。`gh alias set <名前> '!…'` / `gh alias set --shell <名前> …` の値 (`!` を剥がす) と、
-    `git config alias.<名前> '!…'` の値。(文字列, 段の位置) の組。"""
+    """§17.24 (#478 項目 6・差し戻し 1 の P2-1): alias の定義が実行する shell の文字列 (`!` を剥がす)。3 つの定義の形を同じ扱いにする:
+    `gh alias set <名前> '!…'` / `gh alias set --shell <名前> …` の値・`git config alias.<名前> '!…'` の値・
+    `git -c alias.<名前>='!…'` の値。置換で組んだ値は引用された cat ヒアドキュメントの本文に置き換える。"""
     out = []
-    for words, _sep, cur in _walk_segments(parsed, ''):
+
+    def add(value):
+        value = _expand_rule_substs(value) if ('$(' in value or '`' in value) else value
+        out.append(value.strip().lstrip('!'))
+
+    for words, _sep, _cur in _walk_segments(parsed, ''):
         sc = _seg_command(words)
         if sc is None:
             continue
-        head, args, _k = sc
-        ops = _operands(args)
-        if head == 'gh' and len(ops) >= 3 and ops[0][0] == 'alias' and ops[1][0] == 'set':
-            value = _expand_rule_substs(ops[3][0]) if len(ops) >= 4 else ''
-            if value.lstrip().startswith('!') or any(a[0] == '--shell' or a[0] == '-s' for a in args):
-                out.append(value.strip().lstrip('!'))
+        head, args, k = sc
+        if head == 'gh':
+            ops = _operands(args)
+            if len(ops) >= 3 and ops[0][0] == 'alias' and ops[1][0] == 'set':
+                value = ops[3][0] if len(ops) >= 4 else ''
+                if _expand_rule_substs(value).lstrip().startswith('!') or any(a[0] in ('--shell', '-s') for a in args):
+                    add(value)
+            continue
+        if not _is_git_word(words[k][0]):
+            continue
+        call = _git_effective_dir(args, None)
+        for value, _ok in call.local_aliases.values():
+            if _expand_rule_substs(value).lstrip().startswith('!'):
+                add(value)
+        if call.sub == 'config':
+            pos = [w for w, _ok in call.rest_words if not w.startswith('-')]
+            for idx, w in enumerate(pos):
+                if w.lower().startswith('alias.') and idx + 1 < len(pos):
+                    if _expand_rule_substs(pos[idx + 1]).lstrip().startswith('!'):
+                        add(pos[idx + 1])
+                    break
     return out
 
 
+def _shell_value_may_destroy(text, known=None):
+    """§17.24 (差し戻し 1 の P2-2): alias の shell の値 (`!` を剥がした文字列) を読む 1 か所。中身に破壊的 git・結び付けの語
+    (_text_danger) があるか、中の git が破壊的がありうる (§17.22 の _may_run_destructive_git = _call_destructive: 未知の
+    サブコマンド・変数や置換で決まらない語・先頭の語が決まらない `$g …`・包みの中の git) なら True。同じ値の中の代入
+    (`g=git; $g …`) は _local_known で追う。読めなければ True。"""
+    known = known or {}
+    if _text_danger(text):
+        return True
+    return _may_run_destructive_git(text, _local_known(text, known))
+
+
 def _alias_defs_deny(command, anchors, known, cwd):
-    """§17.24 (#478 項目 6): gh の alias の値 (shell の文字列) を、実行経路の中身として見る。結び付けの語を含むなら DENY・出発点が
-    主 checkout なら破壊的 git (§17.19) の語でも DENY・出発点が linked worktree なら主 checkout へ戻る形 (_departure_deny) でも DENY。"""
+    """§17.24 (#478 項目 6・差し戻し 1 の P2-1/P2-2): alias の定義の shell の値 (gh alias set・git config alias・-c alias。
+    _alias_def_payloads) を、実行経路の中身として見る。定義の時点で見るので、同じコマンドで呼ぶ形も後で別のコマンドで呼ぶ形も
+    同じ答えになる。結び付けの語を含むなら DENY・出発点が主 checkout なら破壊的がありうる中身 (_shell_value_may_destroy) で
+    DENY・出発点が linked worktree なら中身を出発点からのコマンドとして _departure_deny に通し、主 checkout へ戻る形で DENY。"""
     parsed = _tokenize(command, known)
     if not parsed.ok:
         return False
@@ -2614,7 +2672,7 @@ def _alias_defs_deny(command, anchors, known, cwd):
     for text in payloads:
         if string_binds_git_dir(text) or string_binds_git_dir(_TEXT_PUNCT_RE.sub(' ', text)):
             return True
-        if from_main and _text_danger(text):
+        if from_main and _shell_value_may_destroy(text, known):  # 差し戻し 1 の P2-2
             return True
         if (from_wt or not cwd) and _nested_payload_deny(text, anchors, known, cwd):
             return True

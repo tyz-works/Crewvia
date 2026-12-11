@@ -1780,6 +1780,15 @@ _t53_deny_wt=(
   'git -C ../../../.. subtree pull --prefix=a o m'
   'git -C ../../../.. subtree merge o'
   'git -C ../../../.. -c alias.x="!git checkout -b q" x'
+  # 差し戻し 1 (P2-1): git config alias の「!」値も gh alias set と同じ経路 (定義の時点で W 出発の中身として見る)
+  "git config alias.zz '!git -C $FAKE_TARGET checkout -b y' && git zz"
+  "git config alias.zz '!git -C $FAKE_TARGET checkout -b y'; git zz"
+  "git config alias.zz '!git -C $FAKE_TARGET checkout -b y'"
+  "git config alias.zz '!cd $FAKE_TARGET && git checkout -b y' && git zz"
+  "git config --local alias.zz '!git -C $FAKE_TARGET checkout -b y'"
+  # 差し戻し 1 (P2-2): T に到達する「!」値の中の変数・未知のサブコマンド
+  "gh alias set zz '!g=git; \$g -C $FAKE_TARGET checkout -b y'"
+  "git -C $FAKE_TARGET -c alias.x='!git co -b y' x"
 )
 for c in "${_t53_deny_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
@@ -1803,6 +1812,19 @@ _t53_deny_t=(
   'env git subtree pull --prefix=a o m'
   'git "$(git log -1 --format=%s)" -b y'
   'git -c alias.x="!git checkout -b q" x'
+  # 差し戻し 1 (P2-2): 「!」値の中の変数・未知のサブコマンド・関数の中の cd
+  "git -c alias.x='!g=git; \$g checkout -b y' x"
+  "git -c alias.x='!git co -b y' x"
+  "git -c alias.x='!git up' x"
+  "git -c alias.x='!f(){ g=git; cd $FAKE_TARGET; \$g checkout -b y; }; f' x"
+  "gh alias set zz '!g=git; \$g -C $FAKE_TARGET checkout -b y'"
+  "gh alias set zz '!git up'"
+  "git config alias.zz '!git co -b y' && git zz"
+  # 差し戻し 1 (P2-3): subtree の verb の前のオプション
+  'git subtree -P a pull o m'
+  'git subtree --prefix=a merge o'
+  'git subtree -q -P a add o m'
+  'git subtree -P a split --rejoin'
 )
 for c in "${_t53_deny_t[@]}"; do
   for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
@@ -1827,6 +1849,9 @@ _t53_ok_wt=(
   "git commit -m $(_t53_cat 'msg')"
   'gh alias set co "pr checkout"'
   'gh alias set lg "!git log --oneline"'
+  "git config alias.zz '!git log --oneline' && git zz"
+  "git -c alias.x='!git co -b y' x"
+  "git config alias.zz '!git checkout -b y' && git zz"
 )
 for c in "${_t53_ok_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
@@ -1838,6 +1863,8 @@ _t53_ok_t=(
   'git status' 'git log' 'git fetch' 'git rev-parse HEAD' 'git worktree list' 'git branch --list' 'git diff'
   'git -c alias.lg="log --oneline" lg' 'git -c alias.st=status st' 'git --version' 'git'
   'git config alias.lg "log --oneline" && git lg'
+  "git -c alias.lg='!git log --oneline' lg"
+  'git subtree -P a push o m' 'git subtree -P a split' 'git subtree push --prefix=a o m'
   "cd $_CWD_WT && git status" "cd $_CWD_WT && git up" "cd $_CWD_WT && git subtree pull --prefix=a o m"
 )
 for c in "${_t53_ok_t[@]}"; do

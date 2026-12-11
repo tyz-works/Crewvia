@@ -2487,9 +2487,10 @@ def _unresolved_destroy(parsed):
     return False
 
 
-_REDIR_IN_FD_RE = re.compile(r'[0-9]*<&([0-9]+)')  # `<&N` / `0<&N` (N は同じコマンドで `exec N<f` した fd)
-_REDIR_IN_BARE_RE = re.compile(r'[0-9]*<>?')  # `<` / `0<` / `<>` / `0<>` だけの語 (入力ファイルは次の語)
-_REDIR_IN_FILE_RE = re.compile(r'[0-9]*<>?(?![<&(>])(.+)', re.S)  # `<f` / `0<f` / `<>f` / `0<>f` (`<<` `<<<` `<&` `<(` は除く)
+_FD_PFX = r'(?:[0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})'  # fd 番号か `{name}` (bash の fd 変数)
+_REDIR_IN_FD_RE = re.compile(_FD_PFX + r'<&([^-].*)')  # `<&N` / `0<&N` / `<&$fd` (N は同じコマンドで `exec N<f` した fd。数字でなければ決まらない fd)
+_REDIR_IN_BARE_RE = re.compile(_FD_PFX + r'<>?')  # `<` / `0<` / `<>` / `0<>` だけの語 (入力ファイルは次の語)
+_REDIR_IN_FILE_RE = re.compile(_FD_PFX + r'<>?(?![<&(>])(.+)', re.S)  # `<f` / `0<f` / `<>f` / `0<>f` (`<<` `<<<` `<&` `<(` は除く)
 _SUBST_WORD_RE = re.compile(r'"[^"]*"|\'[^\']*\'|[^\s;|&()<>"\'`$]+')
 
 
@@ -2504,7 +2505,7 @@ def _redirect_inputs(ops, fdmap):
         w, ok = ops[i]
         m = _REDIR_IN_FD_RE.fullmatch(w)
         if m:
-            f = fdmap.get(m.group(1))
+            f = fdmap.get(m.group(1)) if m.group(1).isdigit() else None
             if f is None:
                 unknown = True
             else:
@@ -2655,7 +2656,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
             xops = [o for o in words[k0 + 1:] if o[0] not in herestrings]
             i = 0
             while i < len(xops):
-                m = re.fullmatch(r'([0-9]+)<>?(?![<&(>])(.*)', xops[i][0], re.S)
+                m = re.fullmatch(r'([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})<>?(?![<&(>])(.*)', xops[i][0], re.S)
                 if m and (m.group(2) or i + 1 < len(xops)):
                     f, fok = (m.group(2), xops[i][1]) if m.group(2) else xops[i + 1]
                     p = _abs(f, cur) if fok and f else None

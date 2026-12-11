@@ -1661,5 +1661,7 @@ ec3d0f9 (§17.23) の誤爆 2 件を直した。**DENY を減らす側の変更�
 #### 17.26.3 範囲外・限界
 - `bash script.sh "$(cat f)"` のように書いたファイルの中身が引数になるだけの形は、bash が `-c` でも `<( )` でもないので見ない。`sh -c "echo $(cat f)"` は §17.25.4 のとおり過検出 (書いた側に破壊的 git があれば DENY)。
 - 置換・`<( )` の入れ子の中の入れ子 (`$(cat $(…))`) は一番外側だけ読む。
+- fd 番号が決まらない `<&$fd` (`exec {fd}<f` の fd 変数・変数で渡した番号) は「決まらない fd」= 書いたファイルのどれかが危険なら DENY (`<&-` は閉じるだけなので読まない)。
+- 環境変数で git に値を実行させる入口 (`GIT_PAGER` / `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` / `GIT_EXTERNAL_DIFF` / `GIT_SSH_COMMAND` / `GIT_ASKPASS` / `GIT_CONFIG_VALUE_*` / `--config-env`) は `_git_exec_values` の対象外 (#493 P2 の範囲外。P3 として別 issue)。
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` の Test 55 (P2-1 の形と変種を cwd W / W/scripts、P2-2 の形を T / T/scripts で DENY、日常の形を OK)。赤は ddb445d の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。総当たり (ddb445d と新 lib を importlib で並べ `decide()` に流した。置換の中の読み取りコマンド 10 種 × 消費側 5 種・リダイレクト 10 形 × 消費側 6 種・fd・xargs の入力 4 通り・T/Ts/W/Ws の difftool / config の値 10 種 × 12 形) の分類は PR 本文と task の Result。

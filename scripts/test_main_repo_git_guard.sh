@@ -1989,6 +1989,125 @@ for c in "${_t54_ok_t[@]}"; do
   _assert_not_blocked "cwd=T (#491 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
 done
 
+echo ""
+echo "--- Test 55 (#493 P2 / §17.26): 書いたファイルを実行する別の書き方・主 checkout 出発の git の exec 系の値 ---"
+# P2-1 (cwd=W / W/scripts): 書いたファイル f の中身が置換・リダイレクト・パイプで命令になる形 (入力の指定は _redirect_inputs の 1 か所)
+_t55_deny_wt=(
+  "${_t54_pre}"'bash -c "$(cat < f)"'
+  "${_t54_pre}"'bash -c "$(head -n 9 f)"'
+  "${_t54_pre}"'bash -c "$(tail -n 3 f)"'
+  "${_t54_pre}"'bash -c "$(sed -n 1,5p f)"'
+  "${_t54_pre}"'bash -c "$(cat f; echo)"'
+  "${_t54_pre}"'bash -c "$(cat -- f)"'
+  "${_t54_pre}"'sh -c "`head f`"'
+  "${_t54_pre}"'eval "$(head f)"'
+  "${_t54_pre}"'bash <<< "$(head f)"'
+  "${_t54_pre}"'"$(head f)"'
+  "${_t54_pre}"'bash 0<>f'
+  "${_t54_pre}"'bash 0<> f'
+  "${_t54_pre}"'bash <>f'
+  "${_t54_pre}"'bash <> f'
+  "${_t54_pre}"'exec 3<f; bash <&3'
+  "${_t54_pre}"'exec 3< f; bash 0<&3'
+  "${_t54_pre}"'exec 3<>f; bash <&3'
+  "${_t54_pre}"'bash <&3'
+  "${_t54_pre}"'bash <(cat f)'
+  "${_t54_pre}"'bash <(head f)'
+  "${_t54_pre}"'source <(cat f)'
+  "${_t54_pre}"'. <(cat f)'
+  "${_t54_pre}"'xargs -I{} sh -c {} < f'
+  "${_t54_pre}"'xargs -I{} sh -c {} 0<f'
+  "${_t54_pre}"'xargs -I{} sh -c {} 0<>f'
+  "${_t54_pre}"'xargs -I{} sh -c {} <> f'
+  "${_t54_pre}"'xargs sh -c < f'
+  "${_t54_pre}"'xargs -n1 bash -c < f'
+  "${_t54_pre}"'exec 3<f; xargs -I{} sh -c {} <&3'
+  "${_t54_pre}"'cat f | xargs -I{} sh -c {}'
+  "${_t54_pre}"'cat < f | xargs -I{} sh -c {}'
+  "${_t54_pre}"'head f | xargs sh -c'
+  "${_t54_pre}"'cat -- f | xargs -n1 bash -c'
+)
+for c in "${_t55_deny_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#493 P2-1): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# P2-2 (cwd=T / T/scripts): git が値をシェルで実行する入口の値 (difftool -x / --extcmd・config の core.pager 等) が主 checkout で動く
+_t55_deny_t=(
+  "git difftool -x 'git checkout -b y'"
+  "git difftool -yx 'git checkout -b y'"
+  "git difftool -y -x 'git checkout -b y'"
+  "git difftool --extcmd='git checkout -b y'"
+  "git difftool --extcmd 'git checkout -b y'"
+  "git config core.pager 'git checkout -b y' && git log"
+  "git config core.editor 'git checkout -b y' && git log"
+  "git config diff.external 'git checkout -b y'"
+  "git config pager.log 'git checkout -b y'"
+  "git -c core.pager='git checkout -b y' log"
+  "git -c pager.log='git checkout -b y' log"
+  "git -c sequence.editor='git checkout -b y' rebase -i HEAD~1"
+  "git -c core.sshCommand='git commit -m x' fetch"
+  "git difftool -x 'cd .. && git checkout -b y'"
+)
+for c in "${_t55_deny_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#493 P2-2): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の形は OK のまま (W / W/scripts)
+_t55_ok_wt=(
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''bash -c "$(cat < f)"'
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''bash -c "$(head -n 9 f)"'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''bash 0<>f'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''bash <(cat f)'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''exec 3<f; bash <&3'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''cat f | xargs -I{} sh -c {}'
+  "${_t54_pre}"'cat f'
+  "${_t54_pre}"'head f'
+  "${_t54_pre}"'xargs -a f echo'
+  "${_t54_pre}"'xargs echo < f'
+  "${_t54_pre}"'cat f | xargs echo'
+  'bash scripts/test.sh'
+  'bash -c "make test"'
+  'git difftool -y'
+  'git difftool -x meld'
+  'git -c core.editor=true commit'
+  'git -c core.editor=vim commit'
+  'git config core.pager less'
+  'git log'
+)
+for c in "${_t55_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#493 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の形は OK のまま (T / T/scripts。破壊的でない値・git)
+_t55_ok_t=(
+  'git difftool -y'
+  'git difftool -x meld'
+  'git difftool --extcmd=meld'
+  'git difftool -x "code --wait"'
+  'git config core.pager less'
+  "git config core.pager 'less -R'"
+  'git config core.editor vim'
+  'git -c core.pager=less log'
+  "git -c core.pager='less -R' log"
+  'git -c core.editor=true log'
+  'git log'
+  'git status'
+  'bash scripts/sync-main-checkout.sh'
+  './scripts/plan.sh status'
+)
+for c in "${_t55_ok_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#493 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

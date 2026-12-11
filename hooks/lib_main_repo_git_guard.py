@@ -159,6 +159,7 @@ heredoc の本文 (_Parsed.herestrings / heredocs) を実行経路の中身と�
 import fnmatch
 import os
 import re
+import shlex
 import sys
 
 
@@ -175,6 +176,9 @@ DESTRUCTIVE_VERB_RE = re.compile(
     r'\bgit\b[^|;&\n]*\b(?:checkout|switch|reset|merge|rebase|commit|clean|stash|pull)\b'
     r'|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*-D\b'
     r'|\bgit\b[^|;&\n]*\bworktree\b[^|;&\n]*\badd\b'
+    # #489 (§17.19): git subtree の pull / merge / add は作業ツリーを動かす。split は --rejoin を伴うときだけ merge する
+    r'|\bgit\b[^|;&\n]*\bsubtree\b[^|;&\n]*\b(?:pull|merge|add)\b'
+    r'|\bgit\b[^|;&\n]*\bsubtree\b[^|;&\n]*\bsplit\b[^|;&\n]*--rejoin\b'
 )
 
 # t001 (20261209-git-guard-separate-git-dir / §17.21): 文字列判定の「結び付け」。主 checkout の git dir を別の場所に
@@ -185,11 +189,17 @@ _SEGMENT_SPLIT_RE = re.compile(r'[|;&\n]')
 _SEPARATE_GIT_DIR = '--separate-git-dir'
 
 
+def _is_git_token(w: str) -> bool:
+    """語が git か。`!git` (alias の値・gh alias set の値の先頭。#478) も git (先頭の `!` は剥がす)。"""
+    w = w.lstrip('!')
+    return w == 'git' or w.endswith('/git')
+
+
 def string_binds_git_dir(text: str) -> bool:
     """text (クォートを剥がした後のコマンド文字列でよい) に、主 checkout の git dir を結び付けうる git があるか。"""
     for seg in _SEGMENT_SPLIT_RE.split(text):
         words = seg.split()
-        if not any(w == 'git' or w.endswith('/git') for w in words):
+        if not any(_is_git_token(w) for w in words):
             continue
         for w in words:
             key = w.split('=', 1)[0]
@@ -385,7 +395,7 @@ def string_binds_git_dir_unquoted(command: str) -> bool:
     """
     for seg in _SEGMENT_SPLIT_RE.split(strip_quote_chars(command)):
         words = seg.split()
-        gi = next((i for i, w in enumerate(words) if w == 'git' or w.endswith('/git')), None)
+        gi = next((i for i, w in enumerate(words) if _is_git_token(w)), None)
         if gi is None:
             continue
         pre = [w for w in words[:gi] if not _ASSIGN_RE.match(w)]
@@ -525,6 +535,50 @@ def _expand(text, known, quoted_single=False):
     return out, resolved
 
 
+_ANSI_C_SIMPLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t',
+                  'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+
+
+def _ansi_c_decode(body):
+    """§17.24: bash の `$'…'` の中身の escape を解く (\\xHH・\\NNN (8 進)・\\uHHHH・\\UHHHHHHHH・\\cX・\\n 等)。
+    解けない escape はそのまま (バックスラッシュも残す)。"""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != '\\' or i + 1 >= n:
+            out.append(c); i += 1; continue
+        d = body[i + 1]
+        if d in _ANSI_C_SIMPLE:
+            out.append(_ANSI_C_SIMPLE[d]); i += 2
+            continue
+        m = None
+        if d == 'x':
+            m = re.match(r'[0-9A-Fa-f]{1,2}', body[i + 2:])
+            base, skip = 16, 2
+        elif d in '01234567':
+            m = re.match(r'[0-7]{1,3}', body[i + 1:])
+            base, skip = 8, 1
+        elif d == 'u':
+            m = re.match(r'[0-9A-Fa-f]{1,4}', body[i + 2:])
+            base, skip = 16, 2
+        elif d == 'U':
+            m = re.match(r'[0-9A-Fa-f]{1,8}', body[i + 2:])
+            base, skip = 16, 2
+        elif d == 'c' and i + 2 < n:
+            out.append(chr(ord(body[i + 2]) & 0x1f)); i += 3
+            continue
+        if m:
+            v = int(m.group(0), base)
+            try:
+                out.append(chr(v & 0xff if base == 8 else v))
+            except (ValueError, OverflowError):
+                out.append(body[i:i + skip + len(m.group(0))])
+            i += skip + len(m.group(0))
+        else:
+            out.append(c + d); i += 2
+    return ''.join(out)
+
+
 def _tokenize(command, known):
     parsed = _Parsed()
     words = []        # 現在の segment の語
@@ -629,6 +683,16 @@ def _tokenize(command, known):
             if buf is None:
                 buf = ''
             i = j + 1
+        elif ch == '$' and command[i + 1:i + 2] == "'":
+            # §17.24 (#478): ANSI-C 引用 `$'…'`。escape (\xHH・\NNN・\uHHHH …) を解いた語にする (`$'\x2d-separate-git-dir=x'`)
+            j = i + 2
+            while j < n and command[j] != "'":
+                j += 2 if command[j] == '\\' else 1
+            if j >= n:
+                parsed.ok = False; break
+            add(_ansi_c_decode(command[i + 2:j])); i = j + 1
+            if buf is None:
+                buf = ''
         elif ch == '$':
             m = _RULE_SAFE_SUBST_RE.match(command, i)
             if m:  # §17.22: 規則が読める置換 (読み取りだけの git・引用された区切り語の cat ヒアドキュメント)
@@ -820,7 +884,7 @@ def _in_main_checkout(path, anchors):
     return False
 
 
-def _git_effective_dir(words, cur):
+def _git_effective_dir(words, cur, aliases=None):
     """words (git の後ろ) を読む。返り値は _GitCall。
 
     - sub / rest / rest_words: サブコマンド・その引数 (rest_words は (text, resolved) の組)
@@ -831,8 +895,13 @@ def _git_effective_dir(words, cur):
       (`cd <主 checkout> && git --work-tree=/tmp/x checkout y` は主 checkout の HEAD を動かす) ので、両方を見る。
       #472 差し戻し 1 (P3-1): 決まらない位置は None の要素として残す (全体を None にしない)。決まった位置が 1 つでも
       主 checkout なら DENY にできる (`.cwd` 無しの `git --work-tree="$TARGET_DIR" checkout -b y`)。
-    - eff: 互換のための代表の位置 (work_tree > git_dir の持ち主 > base)。決まらなければ None。"""
+    - eff: 互換のための代表の位置 (work_tree > git_dir の持ち主 > base)。決まらなければ None。
+    - #478 #479 #489 (§17.24): xsub / xrest_words / xrest = alias を展開した後のサブコマンドとその引数 (alias が無ければ
+      sub / rest_words / rest と同じ)。alias は同じ呼び出しの `-c alias.<名前>=<値>` と、呼び出し側が渡す aliases
+      (同じコマンドの `git config alias.<名前> <値>`) から引く。値が決まらない・`!` の shell・global option 始まりは
+      alias_danger (= 破壊的がありうる)。sub / rest_words は変えない (呼び出し側が語の数を数えて pre を割るため)。"""
     eff = cur
+    local_aliases = {}
     git_dir = work_tree = None
     unresolved = gd_unresolved = wt_given = False
     i = 0
@@ -846,6 +915,10 @@ def _git_effective_dir(words, cur):
             eff = nxt  # 決まらなければ以降の相対パスも決まらない (古い位置を基準にしない)
             i += 2
         elif w in ('-c', '--exec-path', '--namespace') and i + 1 < len(words):
+            if w == '-c':
+                m = _ALIAS_DEF_RE.match(words[i + 1][0])
+                if m:
+                    local_aliases[m.group(1).lower()] = (m.group(2), words[i + 1][1])
             i += 2
         elif w.startswith('--git-dir=') or w == '--git-dir':
             v, vok = (w.split('=', 1)[1], ok) if '=' in w else (words[i + 1] if i + 1 < len(words) else ('', False))
@@ -869,6 +942,9 @@ def _git_effective_dir(words, cur):
     call.rest_words = list(words[i + 1:])
     call.rest = [x[0] for x in call.rest_words]
     call.git_dir, call.work_tree = git_dir, work_tree
+    call.sub_ok = words[i][1] if i < len(words) else True
+    call.local_aliases = local_aliases
+    _expand_alias(call, local_aliases, aliases)
     call.base = None if unresolved else eff
     if gd_unresolved:
         repo = None
@@ -879,8 +955,67 @@ def _git_effective_dir(words, cur):
     return call
 
 
+_ALIAS_DEF_RE = re.compile(r'alias\.([^=]+)=(.*)$', re.S | re.I)
+
+
+def _alias_value_words(value, ok):
+    """alias の値を (語のリスト, shell か, 決まらないか) にする。引用された cat ヒアドキュメントの置換は本文に置き換える
+    (値が命令の文字列になる位置)。置換・変数が残れば決まらない。"""
+    text = _expand_rule_substs(value) if ('$(' in value or '`' in value) else value
+    unresolved = ('$' in text or '`' in text) if not ok or text != value else False
+    text = text.strip()
+    if text.startswith('!'):
+        return [text[1:]], True, unresolved
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return [], False, True
+    return words, False, unresolved or not words
+
+
+def _expand_alias(call, local_aliases, aliases):
+    """#478 #479 #489 (§17.24): call.sub が alias なら、展開したサブコマンドと引数を xsub / xrest_words / xrest に置く
+    (git は alias を入れ子に展開する。5 段まで)。決まらない値は alias_danger。"""
+    call.xsub, call.xrest_words, call.alias_danger = call.sub, list(call.rest_words), False
+    amap = dict(aliases or {})
+    amap.update(local_aliases)
+    seen = set()
+    for _ in range(5):
+        name = call.xsub.lower()
+        if not call.xsub or name in seen or name not in amap or not call.sub_ok:
+            break
+        seen.add(name)
+        value, vok = amap[name]
+        words, shell, unresolved = _alias_value_words(value, vok)
+        if unresolved:
+            call.alias_danger = True
+            call.xsub = '!'
+            break
+        if shell:
+            # `!<shell の文字列>`: 中身を _shell_value_may_destroy (shell の値を読む 1 か所) で見る。主 checkout へ戻る語・
+            # 結び付けの語は、定義の値として _alias_defs_deny が出発点ごとに見る (-c / git config / gh alias set 共通)
+            call.alias_danger = call.alias_danger or _shell_value_may_destroy(words[0])
+            call.xsub = '!'
+            call.alias_shell = words[0]
+            break
+        if words[0].startswith('-'):
+            call.alias_danger = True  # global option 始まりの値は読まない
+            call.xsub = '!'
+            break
+        call.xsub = words[0]
+        call.xrest_words = [(w, True) for w in words[1:]] + call.xrest_words
+    call.xrest = [x[0] for x in call.xrest_words]
+
+
 class _GitCall:
     sub = ''
+    sub_ok = True
+    xsub = ''
+    xrest = ()
+    xrest_words = ()
+    alias_danger = False
+    alias_shell = ''
+    local_aliases = {}
     rest = ()
     rest_words = ()
     base = None
@@ -939,6 +1074,36 @@ def _config_writes_binding_key(rest):
     return True  # key が位置引数に無い (オプションの値の位置にある等) = 分からない → 書く側
 
 
+def _config_alias_values(rest):
+    """§17.24: `git config …` (rest はサブコマンドの後ろ) が alias.<名前> に書く値の語 (位置引数の key の次)。無ければ空。"""
+    pos = [r for r in rest if not r.startswith('-')]
+    for idx, r in enumerate(pos):
+        if r.lower().startswith('alias.') and idx + 1 < len(pos):
+            return [pos[idx + 1]]
+    return []
+
+
+def _config_aliases(parsed):
+    """§17.24: 同じコマンドの `git config [--local] alias.<名前> <値>` が定義する alias の写し (名前 -> (値, 解決済み))。"""
+    out = {}
+    for tok in parsed.tokens:
+        if tok[0] != 'seg':
+            continue
+        words = tok[1]
+        k = _seg_head_index(words)
+        if k >= len(words) or not _is_git_word(words[k][0]):
+            continue
+        call = _git_effective_dir(words[k + 1:], None)
+        if call.sub != 'config':
+            continue
+        pos = [(w, ok) for w, ok in call.rest_words if not w.startswith('-')]
+        for idx, (w, _ok) in enumerate(pos):
+            if w.lower().startswith('alias.') and idx + 1 < len(pos):
+                out[w[len('alias.'):].lower()] = pos[idx + 1]
+                break
+    return out
+
+
 def _binds_main_git_dir(call, anchors):
     """t001 (20261209-git-guard-separate-git-dir / §17.21): この git の呼び出しが主 checkout の git dir を別の場所に
     結び付ける (または主 checkout の git dir の性質を変えて作業ツリーとの結び付きを変える) か。
@@ -954,10 +1119,10 @@ def _binds_main_git_dir(call, anchors):
         (`git --git-dir=<anchor>/.git --work-tree=/x init` は core.worktree を書く)
       - `git config` の core.worktree / core.bare の書き込みで、書き先が主 checkout の config
         (主 checkout・その linked worktree (共通の config) から・`--file <anchor>/.git/...`)"""
-    sub = call.sub
+    sub = call.xsub  # #478 #479 (§17.24): alias を展開した後のサブコマンド (`-c alias.i='init --separate-git-dir=…' i`)
     git_dir_is_main = call.git_dir is not None and _is_main_git_dir(call.git_dir, anchors)
     if sub in ('init', 'clone'):
-        words = call.rest_words
+        words = call.xrest_words
         # #472 差し戻し 2 (ユーザー決定): `--separate-git-dir` (= あり / なし・省略形・どの位置でも) を伴う init / clone は
         # 行き先・cwd・前の段に関係なく DENY。行き先の状態 (フック時点の `.git`) で決める方式は、前の段が実行時に
         # 行き先へ `.git` を作る形 (`git worktree add --detach $S/nw && git init --separate-git-dir=$S/gd $S/nw`) で漏れる。
@@ -991,12 +1156,18 @@ def _binds_main_git_dir(call, anchors):
     if sub == 'worktree' and git_dir_is_main:
         return DENY_
     if sub == 'config':
-        rest = call.rest
+        rest = call.xrest
+        # #478 (§17.24): alias の定義 (`git config alias.<名前> <値>`) の値が結び付ける git なら、定義の時点で DENY
+        # (後で `git <名前>` として実行される。実行側が別のコマンド・別のセッションでも同じ)。
+        alias_vals = _config_alias_values(rest)
+        if alias_vals and any(string_binds_git_dir(v.lstrip('!').strip() if v.lstrip().startswith('!') else 'git ' + v)
+                              for v in alias_vals):
+            return DENY_
         if not any(r.lower() in _CONFIG_BINDING_KEYS for r in rest):
             return None
         if any(r in _CONFIG_READ_WORDS for r in rest):
             return None
-        if any(not ok for _w, ok in call.rest_words):
+        if any(not ok for _w, ok in call.xrest_words):
             return UNCERTAIN_
         if not _config_writes_binding_key(rest):
             return None
@@ -1337,7 +1508,59 @@ def _is_destructive(sub, rest):
         return True
     if sub == 'worktree' and rest and rest[0] == 'add':
         return True
+    # #489 (§17.24): git subtree の pull / merge / add は作業ツリーを動かす。split は --rejoin を伴うときだけ merge する
+    # 差し戻し 1 (P2-3): verb はオプション (と -P / --prefix 等の値) を飛ばした最初の位置引数 (git-subtree は rev-parse --parseopt
+    # でオプションを並べ替えるので `git subtree -P a pull o m` も有効)
+    if sub == 'subtree':
+        verb = _subtree_verb(rest)
+        if verb in ('pull', 'merge', 'add') or (verb == 'split' and '--rejoin' in rest):
+            return True
     return False
+
+
+# git-subtree の OPTS_SPEC のうち値を取るもの (`-P a` / `--prefix a` の形で値が次の語になる)
+_SUBTREE_VALUE_OPTS = frozenset({'-P', '--prefix', '-m', '--message', '--onto', '-b', '--branch', '--annotate'})
+
+
+def _subtree_verb(rest):
+    """§17.24 (#489 差し戻し 1 の P2-3): `git subtree` の verb = オプションと値を飛ばした最初の位置引数。無ければ ''。"""
+    i = 0
+    while i < len(rest):
+        r = rest[i]
+        if r == '--':
+            return rest[i + 1] if i + 1 < len(rest) else ''
+        if not r.startswith('-') or r == '-':
+            return r
+        i += 2 if r in _SUBTREE_VALUE_OPTS else 1
+    return ''
+
+
+# #489 (§17.24): git 本体のサブコマンド (git --list-cmds=main の集合 + 付属の補助)。alias は組み込みの名前を上書きできない
+# ので、これに無いサブコマンドは alias (設定済み・別の場所で定義された) か外部コマンド (git-foo) の可能性がある。
+# alias の先は破壊的がありうる (§17.19) ので、評価器は主 checkout で動く / 動きうる位置ではこれを「破壊的がありうる」に数える。
+_GIT_BUILTIN_SUBS = frozenset(
+    'add am annotate apply archive bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap '
+    'check-ref-format checkout checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config '
+    'count-objects credential describe diagnose diff diff-files diff-index diff-tree difftool fast-export fast-import fetch '
+    'fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch fsck gc get-tar-commit-id grep '
+    'hash-object help hook index-pack init init-db interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit '
+    'maintenance merge merge-base merge-file merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes '
+    'pack-objects pack-refs patch-id prune prune-packed pull push range-diff read-tree rebase reflog remote repack replace '
+    'request-pull rerere reset restore rev-list rev-parse revert rm send-email shortlog show show-branch show-index '
+    'show-ref sparse-checkout stage stash status stripspace submodule subtree switch symbolic-ref tag unpack-file '
+    'unpack-objects update-index update-ref update-server-info var verify-commit verify-pack verify-tag version '
+    'whatchanged worktree write-tree'.split())
+
+
+def _call_destructive(call):
+    """評価器と §17.22 の検出が使う「この git は破壊的がありうる」の 1 か所 (§17.24)。alias を展開した後のサブコマンドで、
+    §17.19 の集合 (_is_destructive) に当たる・サブコマンドの語が決まらない・alias の値が決まらない/shell が危険・
+    git 本体に無い名前 (alias か外部コマンドの可能性)。サブコマンド無し (`git`・`git --version`) は破壊的でない。"""
+    if call.alias_danger or not call.sub_ok:
+        return True
+    if call.xsub and call.xsub != '!' and call.xsub not in _GIT_BUILTIN_SUBS:
+        return True
+    return _is_destructive(call.xsub, [x[0] for x in call.xrest_words])
 
 
 def _cd_step(head, args, cur):
@@ -1385,6 +1608,7 @@ def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
     cur = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else None
     stack = []
     uncertain = False
+    cfg_aliases = _config_aliases(parsed)  # §17.24: 同じコマンドの git config alias.<名前> <値>
     for tok in parsed.tokens:
         if tok[0] == 'push':
             stack.append(cur); continue
@@ -1418,10 +1642,10 @@ def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
         if head in ('cd', 'pushd', 'popd'):
             cur = _cd_step(head, args, cur)
         elif _is_git_word(head):
-            call = _git_effective_dir(args, cur)
+            call = _git_effective_dir(args, cur, cfg_aliases)
             # §17.21: 主 checkout の git dir を結び付ける git は、破壊的な動詞でなくてもそれ自体が主 checkout を壊しうる
             bind = _binds_main_git_dir(call, anchors)
-            if string_binding and call.sub not in ('init', 'clone', 'config'):
+            if string_binding and call.xsub not in ('init', 'clone', 'config'):
                 uncertain = True
             if bind == DENY_:
                 return DENY_
@@ -1432,7 +1656,7 @@ def evaluate_by_cwd(command, anchors, cwd, known, rule_view=False):
             places = call.places
             in_main = any(p is not None and _in_main_checkout(p, anchors) for p in places)
             unknown = any(p is None for p in places)
-            if not _is_destructive(call.sub, call.rest):
+            if not _call_destructive(call):  # §17.24: alias の先・決まらないサブコマンド・git 本体に無い名前も数える
                 if string_destructive and (in_main or unknown):
                     uncertain = True
                 continue
@@ -1607,6 +1831,7 @@ def _may_run_destructive_git(command, known, readonly_substs_ok=False):
         return True
     if _HEREDOC_OP_RE.search(mask_quotes(command)) and DESTRUCTIVE_VERB_RE.search(command):
         return True
+    cfg_aliases = _config_aliases(parsed)
     for tok in parsed.tokens:
         if tok[0] != 'seg':
             continue
@@ -1623,8 +1848,8 @@ def _may_run_destructive_git(command, known, readonly_substs_ok=False):
         text = ' '.join(texts)
         has_subst = any('$(' in w or '`' in w for w in texts)
         if _is_git_word(head):
-            call = _git_effective_dir(words[k + 1:], None)
-            if _is_destructive(call.sub, call.rest):
+            call = _git_effective_dir(words[k + 1:], None, cfg_aliases)
+            if _call_destructive(call):  # §17.24
                 return True
             # #474 差し戻し 3 の 2: サブコマンドの語 (とそれより前の語 = 値を取るオプションの値) が決まらなければ、
             # どのサブコマンドかを言えない (`git $SUB -b y`・`git ch$X …`)。先頭の語が決まらない `$G checkout` と同じ扱い
@@ -2113,6 +2338,9 @@ def _may_return_to_main(parsed, anchors, cwd):
             continue  # echo "git checkout …" 等の説明文は git を動かさない (§17.22 と同じ 1 か所で決める)
         seg_text = ' '.join(w for w, _ in words)
         destructive = bool(DESTRUCTIVE_VERB_RE.search(seg_text))
+        if not destructive and _is_git_word(words[kk][0]):
+            # §17.24 (#478): サブコマンドが決まらない (置換・変数)・alias の先が破壊的・git 本体に無い名前の git も破壊的がありうる
+            destructive = _call_destructive(_git_effective_dir(words[kk + 1:], None))
         if destructive and probed:
             return True
         if destructive and probe_vars and _probe_in_git_target(words[kk:], probe_vars):
@@ -2356,6 +2584,115 @@ def decide(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> 
     return _decide_one(joined, repo_abs, target_dir, cwd)
 
 
+def _alias_deny(command, anchors, known, cwd):
+    """§17.24 (#478 #479 #489): git の alias (同じ呼び出しの `-c alias.<名前>=<値>`・同じコマンドの `git config alias.<名前> <値>`) を
+    展開した後のサブコマンドで、主 checkout の git dir を結び付ける・主 checkout で破壊的がありうる git か。評価器は置換があると
+    早く UNCERTAIN を返すので (`-c alias.x="$(cat <<'EOF' … EOF)" x`)、置換を含む形も語だけで見るこの経路が別に要る。
+    DENY を足すだけ。alias を使っていない git (xsub == sub) は評価器の答えに任せる (ここでは見ない)。"""
+    parsed = _tokenize(command, known)
+    if not parsed.ok:
+        return False
+    cfg = _config_aliases(parsed)
+    for words, _sep, cur in _walk_segments(parsed, cwd):
+        sc = _seg_command(words)
+        if sc is None or sc[0] != 'git' or not _is_git_word(words[sc[2]][0]):
+            continue
+        call = _git_effective_dir(sc[1], cur, cfg)
+        if call.xsub == call.sub and not call.alias_danger:
+            continue
+        if _binds_main_git_dir(call, anchors) == DENY_:
+            return True
+        if _call_destructive(call) and any(p is not None and _in_main_checkout(p, anchors) for p in call.places):
+            return True
+    return False
+
+
+def _alias_def_payloads(parsed):
+    """§17.24 (#478 項目 6・差し戻し 1 の P2-1): alias の定義が実行する shell の文字列 (`!` を剥がす)。3 つの定義の形を同じ扱いにする:
+    `gh alias set <名前> '!…'` / `gh alias set --shell <名前> …` の値・`git config alias.<名前> '!…'` の値・
+    `git -c alias.<名前>='!…'` の値。置換で組んだ値は引用された cat ヒアドキュメントの本文に置き換える。"""
+    out = []
+
+    def add(value):
+        value = _expand_rule_substs(value) if ('$(' in value or '`' in value) else value
+        out.append(value.strip().lstrip('!'))
+
+    for words, _sep, _cur in _walk_segments(parsed, ''):
+        sc = _seg_command(words)
+        if sc is None:
+            continue
+        head, args, k = sc
+        if head == 'gh':
+            ops = _operands(args)
+            if len(ops) >= 3 and ops[0][0] == 'alias' and ops[1][0] == 'set':
+                value = ops[3][0] if len(ops) >= 4 else ''
+                if _expand_rule_substs(value).lstrip().startswith('!') or any(a[0] in ('--shell', '-s') for a in args):
+                    add(value)
+            continue
+        if not _is_git_word(words[k][0]):
+            continue
+        call = _git_effective_dir(args, None)
+        for value, _ok in call.local_aliases.values():
+            if _expand_rule_substs(value).lstrip().startswith('!'):
+                add(value)
+        if call.sub == 'config':
+            pos = [w for w, _ok in call.rest_words if not w.startswith('-')]
+            for idx, w in enumerate(pos):
+                if w.lower().startswith('alias.') and idx + 1 < len(pos):
+                    if _expand_rule_substs(pos[idx + 1]).lstrip().startswith('!'):
+                        add(pos[idx + 1])
+                    break
+    return out
+
+
+def _shell_value_may_destroy(text, known=None):
+    """§17.24 (差し戻し 1 の P2-2): alias の shell の値 (`!` を剥がした文字列) を読む 1 か所。中身に破壊的 git・結び付けの語
+    (_text_danger) があるか、中の git が破壊的がありうる (§17.22 の _may_run_destructive_git = _call_destructive: 未知の
+    サブコマンド・変数や置換で決まらない語・先頭の語が決まらない `$g …`・包みの中の git) なら True。同じ値の中の代入
+    (`g=git; $g …`) は _local_known で追う。読めなければ True。"""
+    known = known or {}
+    if _text_danger(text):
+        return True
+    return _may_run_destructive_git(text, _local_known(text, known))
+
+
+def _alias_defs_deny(command, anchors, known, cwd):
+    """§17.24 (#478 項目 6・差し戻し 1 の P2-1/P2-2): alias の定義の shell の値 (gh alias set・git config alias・-c alias。
+    _alias_def_payloads) を、実行経路の中身として見る。定義の時点で見るので、同じコマンドで呼ぶ形も後で別のコマンドで呼ぶ形も
+    同じ答えになる。結び付けの語を含むなら DENY・出発点が主 checkout なら破壊的がありうる中身 (_shell_value_may_destroy) で
+    DENY・出発点が linked worktree なら中身を出発点からのコマンドとして _departure_deny に通し、主 checkout へ戻る形で DENY。"""
+    parsed = _tokenize(command, known)
+    if not parsed.ok:
+        return False
+    payloads = _alias_def_payloads(parsed)
+    if not payloads:
+        return False
+    from_main = _starts_in_main_checkout(cwd, anchors)
+    from_wt = _starts_in_linked_worktree(cwd, anchors)
+    for text in payloads:
+        if string_binds_git_dir(text) or string_binds_git_dir(_TEXT_PUNCT_RE.sub(' ', text)):
+            return True
+        if from_main and _shell_value_may_destroy(text, known):  # 差し戻し 1 の P2-2
+            return True
+        if (from_wt or not cwd) and _nested_payload_deny(text, anchors, known, cwd):
+            return True
+    return False
+
+
+def _nested_payload_deny(text, anchors, known, cwd):
+    return _departure_deny(text, anchors, known, cwd or '', 1, True)
+
+
+def _expanded_binds(command, known):
+    """§17.24 (#478 項目 2): 同じコマンドの代入 (`X=--separate-git-dir; git init $X=R/.git n`) と `$'…'` の escape を解いた語で、
+    結び付けの語を探す (_decide_by_string と同じ 2 つの検査)。評価器が決められなかったときだけ使う。"""
+    parsed = _tokenize(command, _local_known(command, known))
+    if not parsed.ok:
+        return False
+    text = '\n'.join(' '.join(w for w, _ in tok[1]) for tok in parsed.tokens if tok[0] == 'seg')
+    return string_binds_git_dir_unquoted(text)  # 語を空白でつないだ形なので引用の外の説明文は包みの規則で除かれる
+
+
 def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = "") -> str:
     # 1) 作業ディレクトリと cd / -C を追った判定 (§17.17)。DENY は確定。OK は「破壊的な git が全部
     #    解決でき、どれも主 checkout の外」のとき確定 (文字列判定の誤爆 P3-2 を消す)。
@@ -2369,6 +2706,11 @@ def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = ""
         return "DENY"
     verdict = evaluate_by_cwd(command, anchors, cwd, known)
     if verdict == DENY_:
+        return "DENY"
+    # §17.24: alias の展開・gh の alias の値・同じコマンドの代入で組んだ語は、評価器が OK を言う形でも DENY を足す
+    lk = _local_known(command, known)
+    if _alias_deny(command, anchors, known, cwd) or _alias_defs_deny(command, anchors, known, cwd) \
+            or (lk != known and evaluate_by_cwd(command, anchors, cwd, lk) == DENY_):
         return "DENY"
     # #481: git が引数の値をシェルで実行するサブコマンド (rebase --exec 等) の値は、評価器が OK を言う形でも見る
     if _starts_in_linked_worktree(cwd, anchors) and _exec_values_deny(command, anchors, known, cwd):
@@ -2386,6 +2728,8 @@ def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = ""
             and evaluate_by_cwd(command, anchors, cwd, known, rule_view=True) != OK_:
         return "DENY"
     # 2) 解決できない・解釈しきれないときは従来の文字列判定 (今までと同じ答え)
+    if _expanded_binds(command, known):  # §17.24: 代入・`$'…'` の escape を解いた語の結び付け
+        return "DENY"
     return _decide_by_string(command, repo_abs, target_dir)
 
 

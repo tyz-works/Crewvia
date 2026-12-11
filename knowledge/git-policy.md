@@ -1352,10 +1352,11 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` Test 39g (P1-1 の 9 形)・39h (P1-2 の 6 形)。どちらも cwd 3 通りで DENY。39i (worktree の日常の形・#468 で意図した形が OK のまま)。赤の確認: lib を 80d0945 に入れ替えると 249 passed / 45 failed (39g・39h の 15 形 × cwd 3)。
 
-**残るもの**: 素の `git pull` (動詞を含まない) は旧も今も OK (P3-3。範囲外)。cd の相対の行き先は `CDPATH` を考えない (既存)。
+**残るもの**: cd の相対の行き先は `CDPATH` を考えない (既存)。(素の `git pull` は #477 で閉じた = 下の 17.19.1。)
 
 
-**17.19.1 `pull` を破壊的の集合に入れた (#477)**: 主 checkout (cwd=T / T/scripts) の素の `git pull` / `--rebase` / `--ff-only` / `origin main` 付きは merge・rebase・HEAD と作業ツリーの移動を起こすので、`checkout` 等と同じ集合 (評価器の `_DESTRUCTIVE_SUBCOMMANDS` と文字列判定の `DESTRUCTIVE_VERB_RE`。包含 (§17.19) は両方に足して保つ) に `pull` を足した。主 checkout 出発は §17.22 で DENY、linked worktree の cwd (W / W/scripts)・`cd W && git pull` は今までどおり OK。`git fetch` は集合に入れない (HEAD・作業ツリーを動かさない) ので OK のまま。主 checkout の更新は Director の `scripts/sync-main-checkout.sh` (中は `git fetch origin main` + `git merge --ff-only origin/main`。pull ではない・Bash 1 呼び出しとして呼ぶので中の git は hook を通らない)。手順書で主 checkout の `git pull` を書く箇所 (`knowledge/dispatcher-restart-after-merge.md` §128・`machine-local-config.md` の手順) は Director / 人間向けで、Director は role で bypass。Worker 向けではない。
+**17.19.1 `pull` を破壊的の集合に入れた (#477)**: 主 checkout (cwd=T / T/scripts) の素の `git pull` / `--rebase` / `--ff-only` / `origin main` 付きは merge・rebase・HEAD と作業ツリーの移動を起こすので、`checkout` 等と同じ集合 (評価器の `_DESTRUCTIVE_SUBCOMMANDS` と文字列判定の `DESTRUCTIVE_VERB_RE`。包含 (§17.19) は両方に足して保つ) に `pull` を足した。主 checkout 出発は §17.22 で DENY、linked worktree の cwd (W / W/scripts)・`cd W && git pull` は今までどおり OK。`git fetch` は集合に入れない (HEAD・作業ツリーを動かさない) ので OK のまま。主 checkout の更新は Director の `scripts/sync-main-checkout.sh` (中は `git fetch origin main` + `git merge --ff-only origin/main`。pull ではない・Bash 1 呼び出しとして呼ぶので中の git は hook を通らない)。手順書で主 checkout の `git pull` を書く箇所 (`knowledge/dispatcher-restart-after-merge.md` の「1. main に fix を pull」の手順・`machine-local-config.md` の手順) は Director / 人間向けで、Director は role で bypass。Worker 向けではない。
+
 ### 17.20 cwd 評価器: worktree の中かどうかを `.git` ファイルで決める (F-1。20261209-git-guard-worktree-root t001)
 
 **穴** (#469 のレビュー F-1。旧 26e95a0 = DENY・#469 / #470 (e61bbb3) = OK): `_in_main_checkout` は anchor の `.claude/worktrees` の下を全部「主 checkout の外」とみなしていた。しかし worktree の root でない場所 (`.claude/worktrees` そのもの・`.claude/worktrees/<mission>`・worktree を消した後に残ったディレクトリ) では git は親をたどって主 checkout を見つける。`cd $TARGET_DIR && cd .claude/worktrees/m/t/.. && git checkout -b x`・`cd $TARGET_DIR && cd .claude/worktrees/m/gone && git checkout -b x` (gone は `.git` の無い残り)・`cd $TARGET_DIR && git -C .claude/worktrees checkout -b x`・`cd $TARGET_DIR && cd .claude/worktrees/m/t && cd -P .. && git checkout -b x` が OK になった。cwd がそういう場所のときの素の git も同じ。
@@ -1375,7 +1376,7 @@ start.sh は pull より前に TARGET_DIR を cwd にして claude を起動す�
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` の fixture を本物の git repo + `git worktree add` の linked worktree にした (`_mk_git_repo` / `_mk_worktree`。gc.auto=0 / maintenance.auto=false)。Test 39j (F-1 の 4 形と変種 9 形 × cwd 3・cwd が中間 / 残りの素の git 3・cwd=W からの `..` 4・差し戻し 1 の「前の段で行き先を作る」5 形 (`git worktree add` の相対 / `$TARGET_DIR`・`reset --hard`・`git -C`・`git clone`)) は DENY、39k (W と W/scripts での日常の形・#468 の意図した形・cwd=T からの worktree への cd / `-C`・crewvia 本体の worktree) は OK。赤の確認: lib を e61bbb3 に入れ替えると 322 passed / 35 failed (39j の F-1 の 34 件と、意図して deny に移した Test 39b の 1 件)。d2acdcc に入れ替えると 352 passed / 5 failed (作る形の 4 件 (`git -C` の形は d2acdcc でも DENY) と Test 39b の 1 件)。`tests/test_git_decisions_go_through_policy.py` の許可リストの行は `_in_main_checkout` → `_is_linked_worktree_under` に移した (`.claude/worktrees` の文字列を持つ関数が変わったため)。
 
-**残るもの**: `git pull --rebase` / 素の `git pull` を cwd が主 checkout で打つ形 (P3-3)。F-2 (symlink と `..` の扱い: 評価器は realpath で追うので `cd -L` の論理パスとずれうる)。
+**残るもの**: F-2 (symlink と `..` の扱い: 評価器は realpath で追うので `cd -L` の論理パスとずれうる)。
 
 ### 17.21 cwd 評価器: 主 checkout の git dir を結び付ける git を破壊的に扱う (P3-c。20261209-git-guard-separate-git-dir t001)
 
@@ -1595,3 +1596,27 @@ ec3d0f9 (§17.23) の誤爆 2 件を直した。**DENY を減らす側の変更�
 8. P3-7 / P3-8 は §17.23.4 に限界として明記。P3-10 (`git -C … -c alias.x=checkout x`) は main と同じ (範囲外)。
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` の Test 49 (A・B・C の形と変種 × cwd W / W/scripts / T / T/scripts。差し戻し 1 の 1・2 を OK・3〜6 を DENY。日常の形が OK のまま)。赤は b4110c4 / be37f0e の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。
+
+### 17.24 alias の値・代入した変数・escape・未知のサブコマンド・subtree (#478 #479 #489。20261210-git-guard-alias-expansion t001)
+
+#### 17.24.1 穴 (d2994b8 = main で OK だったもの。fixture の本物の linked worktree で確認)
+- #478 (cwd=W): 代入で結び付けの語を作る形 (`X=--separate-git-dir` の後に `$X=R/.git` を渡す・2 つの変数をつなぐ・`env` で包む)・`-c` の alias の値に `init --separate-git-dir=…` を書く形・alias の値を cat ヒアドキュメントの置換で渡す形・`gh alias set zz '!git init --separate-git-dir=…'` で alias を作ってから呼ぶ形・`$'\x2d-separate-git-dir=…'` の escape で語を作る形・サブコマンドを置換で作る形。
+- #479 (cwd=W): `-C` で主 checkout へ戻る相対パス + `-c alias.x=checkout` + `x -b y`。
+- #489 (cwd=T): 設定済みの alias (`git up`・`git co -b x`・同じコマンドで `git config alias.up pull` してから `git up`)・`git subtree pull|merge …`。
+
+#### 17.24.2 実装 (判定の系統は増やしていない: worktree の中か = `_is_linked_worktree_under`・破壊的の集合 = §17.19・結び付け = `string_binds_git_dir`・代入の追跡 = `_local_known`)
+1. **alias の展開** (`_git_effective_dir(words, cur, aliases)` → `_expand_alias`): 同じ呼び出しの `-c alias.<名前>=<値>` と、同じコマンドの `git config alias.<名前> <値>` (`_config_aliases`) から alias を引き、展開後のサブコマンド・引数を `call.xsub` / `xrest_words` に置く (`sub` / `rest_words` は変えない。呼び出し側が語の数で pre を割るため)。入れ子は 5 段まで。値の先頭の語がサブコマンド。cat ヒアドキュメントの置換は本文に置き換えてから読む。値が決まらない・global option 始まり・`!` の shell の中身が破壊的がありうる (`_shell_value_may_destroy`。5. を参照) なら `alias_danger`。評価器の `_binds_main_git_dir` と破壊的の判定は展開後 (`xsub`) を見る。
+2. **「破壊的がありうる」は `_call_destructive` の 1 か所** (評価器と §17.22 の `_may_run_destructive_git` が共有): alias_danger・サブコマンドの語が決まらない・**git 本体に無い名前** (`_GIT_BUILTIN_SUBS`。alias は組み込みを上書きできないので、無い名前は設定済みの alias か外部コマンドの可能性)・§17.19 の集合 (`_is_destructive`)。主 checkout (cwd=T / `-C` / cd で到達) で動く・動きうる位置でだけ効く。cwd=W に留まる未知のサブコマンドは今までどおり OK (W で動くだけ)。主 checkout へ戻る語 (`-C <主 checkout>`・cd) と組になれば DENY。
+3. **subtree** (§17.19 の集合に足した。`_is_destructive` と `DESTRUCTIVE_VERB_RE` の両方): `subtree pull|merge|add` と `subtree split --rejoin`。`subtree split` / `push` / `diff` は入れない。verb はオプションと値 (`-P` / `--prefix` / `-m` / `--message` / `--onto` / `-b` / `--branch` / `--annotate`) を飛ばした最初の位置引数で決める (`_subtree_verb`。git-subtree は `rev-parse --parseopt` でオプションを並べ替えるので `git subtree -P a pull o m` も有効。差し戻し 1 の P2-3)。
+4. **`_alias_deny`** (`_decide_one`): 置換があると評価器は早く UNCERTAIN を返す ので、語だけを `_walk_segments` で追い、alias を使う git (xsub != sub) が結び付ける・主 checkout で破壊的がありうるなら DENY を足す (包み `env git …` も)。DENY を足すだけ。
+5. **alias の定義も見る**: `git config alias.<名前> <値>` の値が結び付ける git なら定義の時点で DENY (`_binds_main_git_dir` の config)。shell の値 (`gh alias set <名前> '!…'` / `--shell`・`git config alias.<名前> '!…'`・`git -c alias.<名前>='!…'`。3 つの形を `_alias_def_payloads` で同じに集める。差し戻し 1 の P2-1) は実行経路の中身として見る (`_alias_defs_deny`): 結び付けの語は常に DENY・出発点が主 checkout なら中身が破壊的がありうる (`_shell_value_may_destroy`)・出発点が linked worktree なら中身を出発点からのコマンドとして `_departure_deny` に通し主 checkout へ戻る形 (`-C <主 checkout>`・cd・その中の未知のサブコマンドも評価器の `_call_destructive` で数える) で DENY。定義の時点で見るので、同じコマンドで呼ぶ形も後で別のコマンドで呼ぶ形も同じ答え。`_shell_value_may_destroy` は shell の値を読む 1 か所 (差し戻し 1 の P2-2): `_text_danger` か、§17.22 の `_may_run_destructive_git` (= 中の git に `_call_destructive`: 未知のサブコマンド・変数や置換で決まらない語・先頭が決まらない `$g …`) を同じ値の中の代入 (`g=git; $g …`) を `_local_known` で追った語で当てる。`-c alias.lg='!git log --oneline'` のような非破壊の shell alias は OK。`string_binds_git_dir` は `!git` (alias の値の先頭) も git の語として読む (`_is_git_token`)。
+6. **代入と escape**: `_tokenize` が ANSI-C 引用の escape (`\xHH`・`\NNN`・`\uHHHH`・`\UHHHHHHHH`・`\cX`・`\n` 等。`_ansi_c_decode`) を解いた 1 語にする。`_decide_one` は `_local_known` (同じコマンドの代入) で展開した語で評価器を通して DENY なら DENY (DENY を足すだけ。OK の門には渡さない)、評価器が決められなかったとき (`_decide_by_string` の前) は展開した語をつなぎ直した文字列を `string_binds_git_dir_unquoted` に通す (`_expanded_binds`)。
+7. env の停止スイッチ無し・fail-closed。
+
+#### 17.24.3 範囲外・限界
+- サブコマンドを置換で作る形 (`git "$(git log …)" -b y`) は、cwd=W に留まる形 (`-C` / cd / `GIT_*` が無い) なら OK のまま (置換の出力が 1 語のサブコマンド名になるだけで W の中で動く。引用されない置換の単語分割で結び付けの語に化ける形は追わない)。`-C` / cd で主 checkout へ戻る語や cwd=T と組なら DENY (Test 53)。
+- `-c alias.<名前>=<値>` の値に結び付けの語があれば、その alias を使わない呼び出しでも DENY (語の存在で決める・§17.21 と同じ)。
+- 設定ファイルに永続化された alias の中身は読まない。未知の名前を主 checkout で動かすことを DENY にして守る (T の日常の読み取り status / log / diff / fetch / show / rev-parse / worktree list / branch --list は git 本体の名前なので OK)。git 本体に無い外部コマンド (`git lfs …` 等) を主 checkout 出発で打つ形は DENY (誤爆。Worker の作業は worktree)。
+- #483 の文書のずれ (§17.19 / §17.20 の素の pull の記述・§17.19.1 の行番号・README の主 checkout の pull の手順・§17.19.1 と §17.20 の間の空行) は同じ PR で直した (#483 は閉じない。#483 の残り: `_WT_DESTROY_*` への rsync / tar -x / unzip・docstring のずれ)。
+
+**テスト**: `scripts/test_main_repo_git_guard.sh` の Test 53 (穴の形と変種 × cwd W / W/scripts・T / T/scripts を DENY、日常の形を OK)。赤は d2994b8 の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。総当たり (d2994b8 と新 lib を importlib で並べ `decide()` に流した) の分類は PR 本文と task の Result。

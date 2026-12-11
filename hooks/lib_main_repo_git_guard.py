@@ -178,7 +178,7 @@ DESTRUCTIVE_VERB_RE = re.compile(
     r'|\bgit\b[^|;&\n]*\bworktree\b[^|;&\n]*\badd\b'
     # #489 (§17.19): git subtree の pull / merge / add は作業ツリーを動かす。split は --rejoin を伴うときだけ merge する
     r'|\bgit\b[^|;&\n]*\bsubtree\b[^|;&\n]*\b(?:pull|merge|add)\b'
-    r'|\bgit\b[^|;&\n]*\bsubtree\b[^|;&\n]*\bsplit\b[^|;&\n]*--rejoin\b'
+    r'|\bgit\b[^|;&\n]*\bsubtree\b[^|;&\n]*\b(?:split|push)\b[^|;&\n]*--r(?:e(?:j(?:o(?:i(?:n)?)?)?)?)?(?![A-Za-z-])'
 )
 
 # t001 (20261209-git-guard-separate-git-dir / §17.21): 文字列判定の「結び付け」。主 checkout の git dir を別の場所に
@@ -973,6 +973,24 @@ def _alias_value_words(value, ok):
     return words, False, unresolved or not words
 
 
+def _shell_alias_payload(value, rest_words):
+    """#491 (§17.25): git が `!` の alias を実行する形 = 値 + 呼び出しの残りの引数 (git は `"$@"` として引数を付け足す)。
+    `-c alias.x='!git' x checkout -b y` の中身は `git checkout -b y`。shell alias の中身を作る 1 か所 (呼び出しの評価と
+    _alias_deny が共有する)。引数は引用して付ける (決まらない語は引用された文字列になり、サブコマンドとして読めない = 破壊的がありうる側)。"""
+    return value + ''.join(' ' + shlex.quote(w) for w, _ok in rest_words)
+
+
+def _worktree_top(path):
+    """#491 (§17.25): git が `!` の alias を実行する位置 = 作業ツリーの最上位 (path から上にたどって最初の .git の場所。
+    W なら W・T/scripts なら T)。決まらなければ None。"""
+    if not path or not os.path.isabs(path):
+        return None
+    d = os.path.realpath(path)
+    while d != '/' and not os.path.lexists(d + '/.git'):
+        d = os.path.dirname(d)
+    return d if d != '/' else None
+
+
 def _expand_alias(call, local_aliases, aliases):
     """#478 #479 #489 (§17.24): call.sub が alias なら、展開したサブコマンドと引数を xsub / xrest_words / xrest に置く
     (git は alias を入れ子に展開する。5 段まで)。決まらない値は alias_danger。"""
@@ -990,13 +1008,17 @@ def _expand_alias(call, local_aliases, aliases):
         if unresolved:
             call.alias_danger = True
             call.xsub = '!'
+            if shell:  # #491: 決まらない値でも `!` の shell なら、読める範囲を中身 (値 + 残りの引数) として最上位から評価させる
+                call.alias_shell = _shell_alias_payload(words[0], call.xrest_words)
             break
         if shell:
             # `!<shell の文字列>`: 中身を _shell_value_may_destroy (shell の値を読む 1 か所) で見る。主 checkout へ戻る語・
             # 結び付けの語は、定義の値として _alias_defs_deny が出発点ごとに見る (-c / git config / gh alias set 共通)
-            call.alias_danger = call.alias_danger or _shell_value_may_destroy(words[0])
+            # #491: 中身は値 + 呼び出しの残りの引数 (`'!git' x checkout -b y` は `git checkout -b y`)
+            payload = _shell_alias_payload(words[0], call.xrest_words)
+            call.alias_danger = call.alias_danger or _shell_value_may_destroy(payload)
             call.xsub = '!'
-            call.alias_shell = words[0]
+            call.alias_shell = payload
             break
         if words[0].startswith('-'):
             call.alias_danger = True  # global option 始まりの値は読まない
@@ -1512,27 +1534,70 @@ def _is_destructive(sub, rest):
     # 差し戻し 1 (P2-3): verb はオプション (と -P / --prefix 等の値) を飛ばした最初の位置引数 (git-subtree は rev-parse --parseopt
     # でオプションを並べ替えるので `git subtree -P a pull o m` も有効)
     if sub == 'subtree':
-        verb = _subtree_verb(rest)
-        if verb in ('pull', 'merge', 'add') or (verb == 'split' and '--rejoin' in rest):
+        verb, rejoin, unknown = _subtree_parse(rest)
+        # #491 (§17.25): 長いオプションは git の parseopt と同じ前方一致 (`--pre` / `--rej`)。読めないオプションは破壊的がありうる
+        if unknown or verb in ('pull', 'merge', 'add') or (verb in ('split', 'push') and rejoin):
             return True
     return False
 
 
-# git-subtree の OPTS_SPEC のうち値を取るもの (`-P a` / `--prefix a` の形で値が次の語になる)
-_SUBTREE_VALUE_OPTS = frozenset({'-P', '--prefix', '-m', '--message', '--onto', '-b', '--branch', '--annotate'})
+# git-subtree の OPTS_SPEC (長いオプション -> 値を取るか)。git-subtree は `git rev-parse --parseopt` で読むので、長いオプションは
+# 曖昧でない前方一致 (`--pre` = --prefix・`--rej` = --rejoin) と `--no-` 付きの否定形を受け付ける (#491)
+_SUBTREE_LONG = {'quiet': False, 'debug': False, 'prefix': True, 'message': True, 'annotate': True, 'branch': True,
+                 'ignore-joins': False, 'onto': True, 'rejoin': False, 'squash': False}
+_SUBTREE_VERBS = frozenset({'add', 'merge', 'split', 'pull', 'push', 'diff'})
+_SUBTREE_SHORT = {'q': False, 'd': False, 'P': True, 'm': True, 'b': True}
 
 
-def _subtree_verb(rest):
-    """§17.24 (#489 差し戻し 1 の P2-3): `git subtree` の verb = オプションと値を飛ばした最初の位置引数。無ければ ''。"""
+def _subtree_long(name):
+    """parseopt の長いオプションの読み方: 完全一致 → 曖昧でない前方一致。(正式名, 値を取るか) か None (読めない・曖昧)。"""
+    if name in _SUBTREE_LONG:
+        return name, _SUBTREE_LONG[name]
+    hits = [k for k in _SUBTREE_LONG if name and k.startswith(name)]
+    return (hits[0], _SUBTREE_LONG[hits[0]]) if len(hits) == 1 else None
+
+
+def _subtree_parse(rest):
+    """§17.24 / §17.25 (#491): `git subtree` の引数を読む。(verb, rejoin, unknown)。verb = オプションと値を飛ばした最初の位置引数 (無ければ '')。
+    rejoin = --rejoin (前方一致・`--no-rejoin` も数える = 破壊的の側)。unknown = 読めないオプション (未知・曖昧な前方一致)。"""
+    verb, rejoin, unknown = '', False, False
     i = 0
     while i < len(rest):
         r = rest[i]
         if r == '--':
-            return rest[i + 1] if i + 1 < len(rest) else ''
+            verb = verb or (rest[i + 1] if i + 1 < len(rest) else '')
+            break
         if not r.startswith('-') or r == '-':
-            return r
-        i += 2 if r in _SUBTREE_VALUE_OPTS else 1
-    return ''
+            verb = verb or r  # 最初の位置引数が verb。後ろのオプション (`split --rejoin`) も読み続ける
+            i += 1
+            continue
+        if r.startswith('--'):
+            name, eq, _val = r[2:].partition('=')
+            neg = name.startswith('no-')
+            hit = _subtree_long(name[3:] if neg else name)
+            if hit is None:
+                unknown = True
+                i += 1
+                continue
+            canon, takes = hit
+            rejoin = rejoin or canon == 'rejoin'
+            i += 2 if (takes and not eq and not neg) else 1
+        else:
+            j, consumed_next = 1, False
+            while j < len(r):
+                if r[j] not in _SUBTREE_SHORT:
+                    unknown = True
+                    break
+                if _SUBTREE_SHORT[r[j]]:
+                    consumed_next = j == len(r) - 1  # `-P a` は値が次の語・`-Pa` は同じ語の残り
+                    break
+                j += 1
+            i += 2 if consumed_next else 1
+    # verb が読めない (前方一致の値取りオプションが verb を値に食った形 `--p pull --pre a o m` 等。git 自身は unknown command で
+    # 止まるが、読み違いを OK にしない = 破壊的の側)
+    if verb and verb not in _SUBTREE_VERBS:
+        unknown = True
+    return verb, rejoin, unknown
 
 
 # #489 (§17.24): git 本体のサブコマンド (git --list-cmds=main の集合 + 付属の補助)。alias は組み込みの名前を上書きできない
@@ -2199,6 +2264,20 @@ def _probe_in_git_target(words, probe_vars):
 _FILTER_OPT_RE = re.compile(r'--(?:setup|env-filter|tree-filter|index-filter|parent-filter|msg-filter|commit-filter|'
                             r'tag-name-filter)(?:=(.*))?$', re.S)
 _ALIAS_SHELL_RE = re.compile(r'alias\.[^=]+=!(.*)$', re.S | re.I)
+# #487 (§17.25): git が値をシェルで実行する設定キー (pager・editor・ssh・diff / mergetool の外部コマンド)。値は評価器に通すだけなので、
+# 日常の `core.editor=true` / `core.editor=vim` / `core.pager=less` (主 checkout へ戻る語も破壊的 git も無い) は OK のまま
+_EXEC_CONFIG_KEY_RE = re.compile(
+    r'(?:core\.(?:pager|editor|sshcommand|askpass|fsmonitor)|sequence\.editor|diff\.external|pager\..+|'
+    r'(?:difftool|mergetool)\..+\.cmd|credential\..*helper)', re.I)
+_EXEC_CONFIG_KV_RE = re.compile(r'([^=]+)=(.*)$', re.S)
+
+
+def _exec_config_value(text):
+    """`key=value` (-c の値) が _EXEC_CONFIG_KEY_RE の設定なら value (先頭の `!` は外す)。そうでなければ None。"""
+    m = _EXEC_CONFIG_KV_RE.match(text)
+    if m and _EXEC_CONFIG_KEY_RE.fullmatch(m.group(1).strip()):
+        return m.group(2).lstrip('!')
+    return None
 
 
 def _git_exec_values(args):
@@ -2212,7 +2291,26 @@ def _git_exec_values(args):
             m = _ALIAS_SHELL_RE.match(args[i + 1][0])
             if m:
                 out.append(m.group(1))
+            else:
+                v = _exec_config_value(args[i + 1][0])
+                if v is not None:
+                    out.append(v)
     rest = call.rest
+    if call.sub == 'config':  # 同じコマンドで設定する形 (`git config core.pager '…' && git log`)
+        pos = [r for r in rest if not r.startswith('-')]
+        if len(pos) >= 2 and _EXEC_CONFIG_KEY_RE.fullmatch(pos[0].strip()):
+            out.append(pos[1].lstrip('!'))
+    if call.sub == 'difftool':  # -x / --extcmd (rebase -x と同じ読み方。値は git がシェルで実行する)
+        for i, r in enumerate(rest):
+            if r == '--':
+                break
+            if r == '--extcmd' or re.fullmatch(r'-[A-Za-z]*x', r):
+                if i + 1 < len(rest):
+                    out.append(rest[i + 1].lstrip('!'))
+            elif r.startswith('--extcmd='):
+                out.append(r[len('--extcmd='):].lstrip('!'))
+            elif re.fullmatch(r'-[A-Za-z]*x.+', r):
+                out.append(r.split('x', 1)[1].lstrip('!'))
     if call.sub == 'rebase':
         for i, r in enumerate(rest):
             if r == '--exec' or re.fullmatch(r'-[A-Za-z]*x', r):
@@ -2384,9 +2482,36 @@ def _unresolved_destroy(parsed):
     return False
 
 
+_FILE_ARG = r'(?:"[^"]*"|\'[^\']*\'|[^\s)"\'`|;&<>$\\]+)'
+_WRITTEN_SUBST_RE = re.compile(
+    r'\$\(\s*(?:cat\s+(?:--\s+)?|<\s*)(?P<f>' + _FILE_ARG + r')\s*\)|`\s*(?:cat\s+(?:--\s+)?|<\s*)(?P<g>' + _FILE_ARG + r')\s*`')
+_FD_REDIR_IN_RE = re.compile(r'[0-9]+<(?![<&(])(.*)$', re.S)
+
+
+def _written_subst_texts(text, cur, written):
+    """#487 (§17.25): 文字列 text の中の `$(cat f)` / `$(< f)` / バッククォートの同じ形のうち、f が「同じコマンドで書いたファイル」
+    (written: realpath -> その時点までの文字列) のものの、書いた側の文字列。置換の出力が命令になる位置 (bash -c / eval /
+    here-string / 命令の位置) で、`< f` / `cat f | bash` と同じく書いた側を中身として見るための 1 か所。"""
+    out = []
+    for m in _WRITTEN_SUBST_RE.finditer(text):
+        f = (m.group('f') or m.group('g')).strip('"\'')
+        p = _abs(f, cur) if f else None
+        if p and p in written:
+            out.append(written[p])
+    return out
+
+
+def _fd_input_file(word):
+    """#487 (§17.25): `N<f` (fd 番号つきの入力リダイレクト。`0<f` / `3<f`) の f。`N<` だけなら ''。そうでなければ None。"""
+    m = _FD_REDIR_IN_RE.fullmatch(word)
+    return m.group(1) if m else None
+
+
 def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
     """§17.23 B/C (ii): 文字列をシェルが実行する経路の中に、危険なものがあるか。経路に乗る文字列は _tokenize が拾った
-    語・here-string の語 (parsed.herestrings)・ヒアドキュメントの本文 (parsed.heredocs) から取る (差し戻し 1 の 6)。"""
+    語・here-string の語 (parsed.herestrings)・ヒアドキュメントの本文 (parsed.heredocs) から取る (差し戻し 1 の 6)。
+    #487 (§17.25): 同じコマンドで書いたファイル f の中身 (written) は、f を実行するすべての形 (パイプ・`< f` / `N< f`・
+    `$(cat f)` / `$(< f)` を bash -c / eval / here-string / 命令の位置に置く形・`xargs -a f` + シェル) で中身として見る。"""
     seg_index = {id(tok[1]): i for i, tok in enumerate(parsed.tokens) if tok[0] == 'seg'}
     herestrings = set(parsed.herestrings)
 
@@ -2422,6 +2547,25 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
             body = _expand_rule_substs(words[k0][0])
             if body != words[k0][0] and payload_danger(body, cur):
                 return True
+        if k0 < len(words) and words[k0][0][:1] in '$`' and any(
+                _text_danger(t) for t in _written_subst_texts(words[k0][0], cur, written)):
+            return True  # #487: `$(cat f)` / `$(< f)` が命令の位置。書いた側の文字列がそのまま命令になる
+        xi = next((i for i, (w, _ok) in enumerate(words) if os.path.basename(w) == 'xargs'), None)
+        if xi is not None:
+            # #487 (P3): `xargs -a f … sh -c …` — 書いたファイル f が xargs の入力 (-a / --arg-file) で、シェルを起動するなら
+            # f の中身が命令の引数になる (xargs は包みなので sc の先頭は sh)。書いた側の文字列を中身として見る
+            xw = words[xi + 1:]
+            af = []
+            for i, (w, ok) in enumerate(xw):
+                if w in ('-a', '--arg-file') and i + 1 < len(xw):
+                    af.append(xw[i + 1])
+                elif w.startswith('--arg-file='):
+                    af.append((w.split('=', 1)[1], ok))
+                elif re.fullmatch(r'-a.+', w):
+                    af.append((w[2:], ok))
+            if any(os.path.basename(w) in _SHELL_HEADS for w, _ok in xw) and any(
+                    (p := _abs(f, cur)) and p in written and _text_danger(written[p]) for f, fok in af if fok):
+                return True
         if sc is not None:
             head, args, _k = sc
             if head == 'tee':
@@ -2437,6 +2581,14 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     in_files.append(all_ops[i + 1]); i += 2
                 elif w.startswith('<') and not w.startswith('<<') and len(w) > 1:
                     in_files.append((w[1:], ok)); i += 1
+                elif _fd_input_file(w) is not None:  # #487: `bash 0< f` / `bash 3<f` は `< f` と同じ
+                    fd_file = _fd_input_file(w)
+                    if fd_file:
+                        in_files.append((fd_file, ok)); i += 1
+                    elif i + 1 < len(all_ops):
+                        in_files.append(all_ops[i + 1]); i += 2
+                    else:
+                        i += 1
                 else:
                     ops.append(all_ops[i]); i += 1
             if head == 'git' and depth < _NESTED_MAX_DEPTH:
@@ -2444,13 +2596,19 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     return True
             if head in _SHELL_HEADS:
                 payload = None
+                raw_payload = None
                 if head == 'eval':
-                    payload = _expand_rule_substs(' '.join(w for w, _ in args))
+                    raw_payload = ' '.join(w for w, _ in args)
                 elif head not in ('source', '.'):
                     for i, (w, _ok) in enumerate(args):
                         if w.startswith('-') and not w.startswith('--') and 'c' in w and i + 1 < len(args):
-                            payload = _expand_rule_substs(args[i + 1][0])
+                            raw_payload = args[i + 1][0]
                             break
+                if raw_payload is not None:
+                    payload = _expand_rule_substs(raw_payload)
+                    # #487: 中身が `$(cat f)` / `$(< f)` で f を同じコマンドで書いたなら、書いた側の文字列が中身
+                    if any(_text_danger(t) for t in _written_subst_texts(raw_payload, cur, written)):
+                        return True
                 if payload is not None:
                     if depth < _NESTED_MAX_DEPTH and _departure_deny(payload, anchors, known, cur or '', depth + 1, True):
                         return True
@@ -2474,6 +2632,9 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     if _text_danger('\n'.join(chain)) or _text_danger(seg_text):
                         return True
                     if any(payload_danger(t, cur) for t in ext):
+                        return True
+                    # #487: `bash <<< "$(cat f)"` — here-string の中身が書いたファイルの置換
+                    if any(_text_danger(x) for t in ext for x in _written_subst_texts(t, cur, written)):
                         return True
             elif head == 'sed':
                 if any(re.search(r'(?:^|[\s;{}!0-9$,])e(?:\s|;|$)', w) or re.search(r's(.).*\1.*\1[A-Za-z0-9]*e[A-Za-z0-9]*$', w)
@@ -2604,6 +2765,16 @@ def _alias_deny(command, anchors, known, cwd):
             return True
         if _call_destructive(call) and any(p is not None and _in_main_checkout(p, anchors) for p in call.places):
             return True
+        if call.alias_shell:
+            # #491 (§17.25): git は `!` の alias を作業ツリーの最上位で実行する (cwd ではない)。中身 (値 + 残りの引数) を
+            # その位置から評価する。位置が決まらなければ cwd 不明 ('') で評価する
+            top = _worktree_top(call.base) if call.base else None
+            if _nested_payload_deny(call.alias_shell, anchors, known, top or ''):
+                return True
+            # 値が引数を転送する形 (`"$@"` / `$1` / 関数) は、残りの引数が git に渡る: 引数だけの git も評価する
+            if re.search(r'\$[@*1-9]|\$\{[@*1-9]', call.alias_shell) and call.xrest_words:
+                if _nested_payload_deny(_shell_alias_payload('git', call.xrest_words), anchors, known, top or ''):
+                    return True
     return False
 
 
@@ -2660,7 +2831,9 @@ def _alias_defs_deny(command, anchors, known, cwd):
     """§17.24 (#478 項目 6・差し戻し 1 の P2-1/P2-2): alias の定義の shell の値 (gh alias set・git config alias・-c alias。
     _alias_def_payloads) を、実行経路の中身として見る。定義の時点で見るので、同じコマンドで呼ぶ形も後で別のコマンドで呼ぶ形も
     同じ答えになる。結び付けの語を含むなら DENY・出発点が主 checkout なら破壊的がありうる中身 (_shell_value_may_destroy) で
-    DENY・出発点が linked worktree なら中身を出発点からのコマンドとして _departure_deny に通し、主 checkout へ戻る形で DENY。"""
+    DENY・出発点が linked worktree なら中身を cwd と作業ツリーの最上位 (git の alias の実行位置。#491 / §17.25) の両方から
+    _departure_deny に通し、主 checkout へ戻る形で DENY。値は同じコマンドの代入 (`v='!…'; … "$v"`) を追って読む。"""
+    known = _local_known(command, known)  # #491: 変数で渡した定義の値 (`v='!git …'; git config alias.zz "$v"`) も読む
     parsed = _tokenize(command, known)
     if not parsed.ok:
         return False
@@ -2674,8 +2847,11 @@ def _alias_defs_deny(command, anchors, known, cwd):
             return True
         if from_main and _shell_value_may_destroy(text, known):  # 差し戻し 1 の P2-2
             return True
-        if (from_wt or not cwd) and _nested_payload_deny(text, anchors, known, cwd):
-            return True
+        if from_wt or not cwd:
+            # #491: git の alias は作業ツリーの最上位で実行される (gh の alias は cwd)。両方の位置から評価して、どちらかが DENY なら DENY
+            top = _worktree_top(cwd)
+            if _nested_payload_deny(text, anchors, known, cwd) or (top and top != cwd and _nested_payload_deny(text, anchors, known, top)):
+                return True
     return False
 
 
@@ -2709,7 +2885,7 @@ def _decide_one(command: str, repo_abs: str, target_dir: str = "", cwd: str = ""
         return "DENY"
     # §17.24: alias の展開・gh の alias の値・同じコマンドの代入で組んだ語は、評価器が OK を言う形でも DENY を足す
     lk = _local_known(command, known)
-    if _alias_deny(command, anchors, known, cwd) or _alias_defs_deny(command, anchors, known, cwd) \
+    if _alias_deny(command, anchors, lk, cwd) or _alias_defs_deny(command, anchors, known, cwd) \
             or (lk != known and evaluate_by_cwd(command, anchors, cwd, lk) == DENY_):
         return "DENY"
     # #481: git が引数の値をシェルで実行するサブコマンド (rebase --exec 等) の値は、評価器が OK を言う形でも見る

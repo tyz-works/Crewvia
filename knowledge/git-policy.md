@@ -1620,3 +1620,28 @@ ec3d0f9 (§17.23) の誤爆 2 件を直した。**DENY を減らす側の変更�
 - #483 の文書のずれ (§17.19 / §17.20 の素の pull の記述・§17.19.1 の行番号・README の主 checkout の pull の手順・§17.19.1 と §17.20 の間の空行) は同じ PR で直した (#483 は閉じない。#483 の残り: `_WT_DESTROY_*` への rsync / tar -x / unzip・docstring のずれ)。
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` の Test 53 (穴の形と変種 × cwd W / W/scripts・T / T/scripts を DENY、日常の形を OK)。赤は d2994b8 の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。総当たり (d2994b8 と新 lib を importlib で並べ `decide()` に流した) の分類は PR 本文と task の Result。
+
+### 17.25 書いたファイルの実行・git が値を実行する入口・shell alias の実行のされ方・subtree の省略形 (#487 #491。20261211-git-guard-exec-paths t001)
+
+#### 17.25.1 穴 (dedeb43 = main で OK だったもの。fixture の本物の linked worktree で確認)
+- #487 (cwd=W / W/scripts。前段は `cat > f <<'EOF'` / `cd ../../../.. && git <V> -b y` / `EOF`): 次の行が `bash -c "$(cat f)"`・`eval "$(cat f)"`・`bash <<< "$(cat f)"`・`sh -c "$(< f)"`・`bash 0< f` (fd 番号つきの入力リダイレクト)・`xargs -a f -I{} sh -c {}`。git が引数をシェルで実行する入口: `git difftool -y -x "cd … && git <V> -b y"` (`-x` / `--extcmd`)・`git -c core.pager=…` / `pager.*` / `core.editor` / `sequence.editor`。
+- #491: `!` の alias を呼ぶ**残りの引数** (T で `git -c alias.x='!git' x <V> -b y`・`'!git --no-pager'`・`'!exec git'`・`'!command git'`・`git config alias.zz '!git' && git zz <V> -b y`・W で `'!git -C T'` + `x <V> -b y`)・alias が**作業ツリーの最上位で実行される**こと (Ws で `'!cd .. && git <V> -b y'`・`'!git -C .. <V> -b y'`)・subtree の長いオプションの**省略形** (T で `--pre a pull`・`--pr a add`・`--mess x -P a merge`・`-P a split --rej`)・**変数で渡した定義** (W で `v='!git -C T <V> -b y'; git config alias.zz "$v" && git zz`)。
+
+#### 17.25.2 実装 (判定の系統は増やしていない。DENY を足すだけで OK にする側の変更は無い)
+1. **書いたファイルの実行** (`_string_exec_danger`): 書いたファイル f の中身 (`written`) を見る入口を 1 つに揃えた。`_written_subst_texts(text, cur, written)` が `$(cat f)` / `$(< f)` / バッククォートの同じ形で f が written のものの書いた側を返し、`bash -c` / `sh -c` / `eval` の中身・here-string・命令の位置で `_text_danger` に通す。`N< f` / `N<f` は `_fd_input_file` で `< f` と同じ実行するファイルの指定に読む (`<<` / `<&` は除く)。`xargs -a f` / `-af f` / `--arg-file[=]f` は、xargs がシェルを起動するとき (xargs は包みなので `_seg_command` の先頭は sh になる。segment の語から見る) f を中身として見る。
+2. **git が値を実行する入口** (`_git_exec_values`。#481 の `_exec_values_deny` / `_string_exec_danger` が共有): `difftool -x` / `-yx` / `--extcmd[=]` と、`-c` と同じコマンドの `git config` の `core.pager` / `pager.*` / `core.editor` / `sequence.editor` / `core.sshCommand` / `core.askpass` / `core.fsmonitor` / `diff.external` / `difftool.*.cmd` / `mergetool.*.cmd` / `credential.*helper` の値 (先頭の `!` は外す)。値は評価器に通すだけなので、`core.editor=true` / `vim` / `core.pager=less` / `less -R` / `difftool -x meld` のような日常の値は OK のまま。
+3. **shell alias の中身は 1 か所で作る**: `_shell_alias_payload(値, 残りの引数)` = 値 + 引用した残りの引数 (git は `!` の alias に残りの引数を `"$@"` として付け足す)。`_expand_alias` の shell 分岐がこれで `alias_danger` (主 checkout で動く位置) と `call.alias_shell` を決める。決まらない値 (`$` が残る) も `!` なら中身を作る。`_alias_deny` は `call.alias_shell` を**作業ツリーの最上位** (`_worktree_top(call.base)`。W なら W・T/scripts なら T) から `_departure_deny(force)` で評価し、値が引数を転送する形 (`$@` `$1` 関数) は引数だけの git (`git <引数>`) も評価する。位置が決まらなければ cwd 不明で評価する。
+4. **定義の値** (`_alias_defs_deny`): 同じコマンドの代入を `_local_known` で追ってから読む (`v='!…'; git config alias.zz "$v"`・`export v=…`・`-c alias.zz="$v"`)。中身は cwd と作業ツリーの最上位の**両方**から評価し、どちらかが DENY なら DENY (git の alias は最上位・gh の alias は cwd で実行される)。決まらない値の定義は、主 checkout 出発なら `alias_danger` で破壊的がありうる (cwd=W で動くだけの形は今までどおり OK)。§17.24.2 の 5. の「出発点からのコマンドとして」は「最上位と cwd の両方から」に読み替える。
+5. **subtree の省略形** (`_subtree_parse` が verb・rejoin・読めないか を返す 1 か所。`_is_destructive` が使う): git-subtree は `git rev-parse --parseopt` で読むので、長いオプションは曖昧でない前方一致 (`--pre` = --prefix・`--mess` = --message・`--rej` = --rejoin)・`--no-` 付きの否定形・`-Pa` / `-qPa` の短いオプションの束を読む。値を取るオプション (`-P` `-m` `-b` `--prefix` `--message` `--annotate` `--branch` `--onto`) の値は verb にしない。**verb の後ろのオプションも読む** (`split --rej`)。`--rejoin` (`--no-rejoin` も数える = 破壊的の側) は `split` に加え `push` でも HEAD を動かす (実測)。読めないオプション (未知・曖昧)・verb が `add merge split pull push diff` でない (前方一致の値取りが verb を食った `--p pull --pre a o m` 等。git 自身は unknown command で止まるが読み違えを OK にしない) は「破壊的がありうる」。文字列判定 (`DESTRUCTIVE_VERB_RE`) の `--rejoin` も `--r…` の前方一致に広げ、`push` を足した。
+
+#### 17.25.3 実測 (fixture の中だけ。git 2.43.0)
+- `git subtree --pre b pull`・`--pr b add` (HEAD が動く)・`--mess x -P b merge`・`-P a split --rej` (HEAD が動く)・`-qPa split --rejoin` は短縮・束ねた形でも通る (git は省略形を受け付ける)。`-P a split --no-rej` は HEAD が動かない (否定が効く)・`-P a push --rej` は HEAD が動く (rejoin の merge)・`--zz` は usage で rc=129・`--p pull --pre b <repo> m` は prefix が `pull` になり `fatal: unknown command '<repo>'` で何も動かない (旧 dedeb43 はこれも DENY にしていた。新も verb が読めないので DENY)。
+- git の `!` の alias は作業ツリーの最上位で `sh -c '<値> "$@"' '<値>' <残りの引数>` として実行される (残りの引数は値の末尾に付く)。
+
+#### 17.25.4 範囲外・限界
+- alias の値の中で関数に引数を渡す形 (`!f(){ git "$@"; }; f`) は、引数だけの git を評価して追う。それ以外の複雑な転送 (`$0`・`xargs`・`eval` 経由) は追わない (cwd=W に留まる形は今までどおり OK)。
+- 値が決まらない alias (`git config alias.zz "$UNK"`) は、主 checkout 出発でだけ「破壊的がありうる」。cwd=W で動くだけの形は OK のまま (§17.24.3 の未知のサブコマンドと同じ)。
+- `sh -c "echo $(cat f)"` のように書いたファイルの中身が命令でなく引数になる形も、書いた側に破壊的 git があれば DENY (過検出。`bash -c "$(cat f)"` と同じ見方で、置換が 1 語の命令かを分けない)。
+- alias の値が `!git log --oneline` のように引数を付け足されて `git log --oneline checkout -b y` になる形は、語の文字列判定が破壊的の語を拾い T 出発では DENY (git 自身は log のパス引数として読む。過検出で実害の無い側)。
+
+**テスト**: `scripts/test_main_repo_git_guard.sh` の Test 54 (穴の形と変種を cwd W / W/scripts・T / T/scripts で DENY、日常の形を OK)。赤は dedeb43 の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。総当たり (dedeb43 と新 lib を importlib で並べ `decide()` に流した) の分類は PR 本文と task の Result。

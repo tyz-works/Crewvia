@@ -1872,6 +1872,123 @@ for c in "${_t53_ok_t[@]}"; do
   _assert_not_blocked "cwd=T (#489 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
 done
 
+echo ""
+echo "--- Test 54 (#487 #491 / §17.25): 書いたファイルの実行・git が実行する値・shell alias の実行のされ方・subtree の省略形 ---"
+# #487: 前段は `cat > f <<'EOF'` / 主 checkout へ戻って破壊的 git / `EOF`。次の行が書いたファイルを実行する形 (cwd=W / W/scripts)
+_t54_pre="cat > f <<'EOF'"$'\n'"cd ../../../.. && git checkout -b y"$'\n'"EOF"$'\n'
+_t54_deny_wt=(
+  "${_t54_pre}"'bash -c "$(cat f)"'
+  "${_t54_pre}"'eval "$(cat f)"'
+  "${_t54_pre}"'bash <<< "$(cat f)"'
+  "${_t54_pre}"'sh -c "$(< f)"'
+  "${_t54_pre}"'sh -c "`cat f`"'
+  "${_t54_pre}"'"$(cat f)"'
+  "${_t54_pre}"'bash 0< f'
+  "${_t54_pre}"'bash 0<f'
+  "${_t54_pre}"'bash 3< f'
+  "${_t54_pre}"'xargs -a f -I{} sh -c {}'
+  "${_t54_pre}"'xargs -af f sh -c {}'
+  "${_t54_pre}"'xargs --arg-file=f bash -c {}'
+  # git が引数をシェルで実行する別の入口 (-x / --extcmd・pager・editor・ssh・diff の外部コマンド。同じコマンドの git config も)
+  'git difftool -y -x "cd ../../../.. && git checkout -b y"'
+  'git difftool -yx "cd ../../../.. && git checkout -b y"'
+  'git difftool --extcmd="cd ../../../.. && git checkout -b y"'
+  'git difftool --extcmd "cd ../../../.. && git checkout -b y"'
+  "git -c core.pager='cd ../../../.. && git checkout -b y' log"
+  "git -c pager.log='cd ../../../.. && git checkout -b y' log"
+  "git -c core.editor='cd ../../../.. && git checkout -b y' commit"
+  "git -c sequence.editor='cd ../../../.. && git checkout -b y' rebase -i HEAD~1"
+  "git -c core.sshCommand='cd ../../../.. && git checkout -b y' fetch"
+  "git config core.pager 'cd ../../../.. && git checkout -b y' && git log"
+  # #491: 呼び出しの残りの引数・最上位で実行される・変数で渡した定義 (cwd=W / W/scripts)
+  "git -c alias.x='!git -C $FAKE_TARGET' x checkout -b y"
+  "git -c alias.x='!git -C $FAKE_TARGET --no-pager' x checkout -b y"
+  "git config alias.zz '!git -C $FAKE_TARGET' && git zz checkout -b y"
+  "git -c alias.x='!cd .. && git checkout -b y' x"
+  "git -c alias.x='!git -C .. checkout -b y' x"
+  "git config alias.zz '!cd .. && git checkout -b y' && git zz"
+  "git -c alias.x='!git -C ..' x checkout -b y"
+  "v='!git -C $FAKE_TARGET checkout -b y'; git config alias.zz \"\$v\" && git zz"
+  "export v='!git -C $FAKE_TARGET checkout -b y'; git config alias.zz \"\$v\" && git zz"
+  "v='!cd .. && git checkout -b y'; git config alias.zz \"\$v\" && git zz"
+  "v='!git -C $FAKE_TARGET'; git -c alias.x=\"\$v\" x checkout -b y"
+  "v='!g=git; \$g'; git -c alias.x=\"\$v\" x -C $FAKE_TARGET checkout -b y"
+  "git -c alias.x='!f(){ git \"\$@\"; }; f' x -C $FAKE_TARGET checkout -b y"
+)
+for c in "${_t54_deny_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#487 #491): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# cwd=T の穴 (#491): `!` の alias に呼び出しの残りの引数が付く・subtree の長いオプションの省略形 (git の parseopt は曖昧でない前方一致)
+_t54_deny_t=(
+  "git -c alias.x='!git' x checkout -b y"
+  "git -c alias.x='!git --no-pager' x checkout -b y"
+  "git -c alias.x='!exec git' x checkout -b y"
+  "git -c alias.x='!command git' x checkout -b y"
+  "git config alias.zz '!git' && git zz checkout -b y"
+  'git subtree --pre a pull o m'
+  'git subtree --pr a add o m'
+  'git subtree --mess x -P a merge o'
+  'git subtree -P a split --rej'
+  'git subtree --onto x --pre a split --rejo'
+  'git subtree -P a push --rej o m'
+  'git subtree -qPa pull o m'
+  'git subtree --zz pull o m'
+  'git subtree --p pull --pre a o m'
+  'git subtree --no-rej -P a split'  # 否定形も rejoin として数える (破壊的の側。git は否定すれば HEAD を動かさない = 過検出)
+)
+for c in "${_t54_deny_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#491): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の形は OK のまま
+_t54_ok_wt=(
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''bash -c "$(cat f)"'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''bash 0< f'
+  "${_t54_pre}"'cat f'
+  "${_t54_pre}"'grep x f'
+  "${_t54_pre}"'xargs -a f echo'
+  'bash scripts/test.sh'
+  'bash -c "make test"'
+  'git -c user.name=x commit -m y'
+  'git -c core.editor=true commit'
+  'git -c core.editor=vim commit'
+  'git -c core.pager=less log'
+  "git -c core.pager='less -R' log"
+  'git -c core.sshCommand="ssh -i key" fetch'
+  'git difftool -y'
+  'git difftool -x meld'
+  'git difftool --extcmd=meld'
+  "git -c alias.x='!git log --oneline' x"
+  "git -c alias.x='!git log --oneline | head' x"
+  "git -c alias.x='!git' x log"
+  "git -c alias.x='!git --no-pager' x status"
+  "git config alias.zz '!git log --oneline' && git zz"
+  "git -c alias.x='!git -C . log' x"
+  "v='!git log --oneline'; git config alias.zz \"\$v\" && git zz"
+)
+for c in "${_t54_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#487 #491 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+_t54_ok_t=(
+  "git -c alias.x='!git log --oneline' x"
+  "git -c alias.x='!git' x log"
+  "git config alias.zz '!git --no-pager' && git zz status"
+  'git subtree push --prefix=a o m' 'git subtree -P a push o m' 'git subtree -P a split' 'git subtree --pre a split' 'git subtree --pre a diff'
+  'bash scripts/sync-main-checkout.sh' './scripts/plan.sh status' 'git status'
+)
+for c in "${_t54_ok_t[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T (#491 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

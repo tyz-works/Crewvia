@@ -2491,6 +2491,7 @@ _FD_PFX = r'(?:[0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})'  # fd 番号か `{name}` (bas
 _REDIR_IN_FD_RE = re.compile(_FD_PFX + r'<&([^-].*)')  # `<&N` / `0<&N` / `<&$fd` (N は同じコマンドで `exec N<f` した fd。数字でなければ決まらない fd)
 _REDIR_IN_BARE_RE = re.compile(_FD_PFX + r'<>?')  # `<` / `0<` / `<>` / `0<>` だけの語 (入力ファイルは次の語)
 _REDIR_IN_FILE_RE = re.compile(_FD_PFX + r'<>?(?![<&(>])(.+)', re.S)  # `<f` / `0<f` / `<>f` / `0<>f` (`<<` `<<<` `<&` `<(` は除く)
+_REDIR_BARE_ANY_RE = re.compile(_FD_PFX + r'(?:<>?|>>?|>\||&>>?|[<>]&)')  # 対象が次の語になるリダイレクトだけの語
 _SUBST_WORD_RE = re.compile(r'"[^"]*"|\'[^\']*\'|[^\s;|&()<>"\'`$]+')
 
 
@@ -2570,7 +2571,8 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
     #487 (§17.25): 同じコマンドで書いたファイル f の中身 (written) は、f を実行するすべての形 (パイプ・`< f` / `N< f`・
     `$(cat f)` / `$(< f)` / `$(head f)` / `$(cat f; echo)` / `<(cat f)` を bash -c / eval / here-string / 命令の位置・`bash <(…)` に置く形・
     `xargs` の入力 (-a / `< f` / `N<f` / パイプの前段) + シェル) で中身として見る。入力の指定の読み方は _redirect_inputs の 1 か所
-    (#493 / §17.26)。"""
+    (#493 / §17.26)。シェルの stdin と xargs の入力は seg_stdin が segment の語全体 (命令の前の `< f bash` も) を同じ範囲で解き、
+    fd を書かない `exec <f` は fd 0 (後ろの stdin を指定しないシェル・xargs の入力) とみなす (#493 差し戻し 1 の P2-a / P2-b)。"""
     seg_index = {id(tok[1]): i for i, tok in enumerate(parsed.tokens) if tok[0] == 'seg'}
     herestrings = set(parsed.herestrings)
 
@@ -2605,7 +2607,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         の文字列を返す。"""
         i = seg_index.get(id(words))
         if i is None or not words or words[-1][0] != '<':
-            return []
+            return [], None
         toks, out, depth, inner, j = parsed.tokens, [], 0, [], i + 1
         while j < len(toks):
             t = toks[j]
@@ -2625,11 +2627,48 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
             elif t[0] == 'seg' and depth > 0:
                 inner.append(' '.join(w for w, _ in t[1]))
             j += 1
+        return out, j
+
+    redir_set = set(parsed.redir_words)
+
+    def head_words(words):
+        """#493 差し戻し 1 の P2-a: 命令の前に置いたリダイレクト (`< f bash`・`0<>f bash`・`<&3 bash`) を飛ばした語の列。
+        _seg_command は `<` を命令とみなすので、命令 (シェル・xargs・git …) を決めるときはこの列で見る。入力の指定は
+        飛ばした語も含めて seg_stdin が読む。"""
+        out, i, lead = [], 0, True
+        while i < len(words):
+            w = words[i][0]
+            # 代入 (`X=1 < f bash`) は飛ばし続ける。skip 語 (`exec 0<f` の exec 等) で止める: その後ろのリダイレクトは
+            # その語のもの (exec の fd の付け替え) なので消さない
+            if lead and _ASSIGN_RE.match(w):
+                out.append(words[i])
+                i += 1
+            elif lead and w in redir_set:
+                i += 2 if _REDIR_BARE_ANY_RE.fullmatch(w) else 1
+            else:
+                lead = False
+                out.append(words[i])
+                i += 1
         return out
 
+    def seg_stdin(words):
+        """#493 (§17.26): segment の入力の指定 (命令の前・後ろのどちらに置いても) を読む 1 か所。シェルと xargs が同じ語の範囲
+        (segment の語全体) をここで解く。(入力ファイルの (語, 解決済み) の列, 決まらない fd があるか)。"""
+        fl, _rest, unk = _redirect_inputs([o for o in words if o[0] not in herestrings], fdmap)
+        return fl, unk
+
+    pending_ps = {}  # #493 差し戻し 1: `< <(cat f) bash` の `<( … )` の書いた側の文字列 -> 後ろの命令の segment (id)
+
     for words, sep, cur in _walk_segments(parsed, cwd):
-        sc = _seg_command(words)
+        hw = head_words(words)
+        sc = _seg_command(hw)
         ext = extras(words)
+        ps_in = pending_ps.pop(id(words), [])  # 命令の前の `< <( … )` が渡す中身
+        if sc is None and words and words[-1][0] == '<':
+            ps_texts, ps_end = procsubst_texts(words, cur)
+            nxt = parsed.tokens[ps_end + 1] if ps_end is not None and ps_end + 1 < len(parsed.tokens) else None
+            if ps_texts and nxt is not None and nxt[0] == 'seg':
+                pending_ps[id(nxt[1])] = ps_texts
         seg_text = ' '.join(w for w, _ in words)
         seg_full = '\n'.join([seg_text] + ext)
         so_far = ' '.join(x for ws, _s in prior for x, _ in ws)
@@ -2642,26 +2681,29 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 p = _abs(t, cur) if t else None
                 if p:
                     written[p] = so_far + '\n' + seg_full
-        k0 = _seg_head_index(words)
-        if k0 < len(words) and words[k0][0].startswith('$(cat'):
+        k0 = _seg_head_index(hw)
+        if k0 < len(hw) and hw[k0][0].startswith('$(cat'):
             # #481: 命令の位置の引用された cat ヒアドキュメントの置換は、本文がそのまま命令として実行される
-            body = _expand_rule_substs(words[k0][0])
-            if body != words[k0][0] and payload_danger(body, cur):
+            body = _expand_rule_substs(hw[k0][0])
+            if body != hw[k0][0] and payload_danger(body, cur):
                 return True
-        if k0 < len(words) and words[k0][0][:1] in '$`' and any(
-                _text_danger(t) for t in _written_subst_texts(words[k0][0], cur, written)):
+        if k0 < len(hw) and hw[k0][0][:1] in '$`' and any(
+                _text_danger(t) for t in _written_subst_texts(hw[k0][0], cur, written)):
             return True  # #487: `$(cat f)` / `$(< f)` が命令の位置。書いた側の文字列がそのまま命令になる
-        if k0 < len(words) and words[k0][0] == 'exec':
-            # #493: `exec 3<f` / `exec 3< f` は fd 3 を f の入力にする (後ろの `bash <&3` が f を実行する)
-            xops = [o for o in words[k0 + 1:] if o[0] not in herestrings]
+        ke = next((i for i, (w, _ok) in enumerate(hw) if not _ASSIGN_RE.match(w)), len(hw))
+        if ke < len(hw) and hw[ke][0] == 'exec':
+            # (_seg_head_index は skip 語の exec を飛ばすので、exec は代入の後の最初の語で見る)
+            # #493: `exec 3<f` / `exec 3< f` は fd 3 を f の入力にする (後ろの `bash <&3` が f を実行する)。
+            # 差し戻し 1 の P2-b: fd を書かない `exec <f` / `exec < f` は fd 0 (後ろの stdin を指定しないシェル・xargs が f を読む)
+            xops = [o for o in hw[ke + 1:] if o[0] not in herestrings]
             i = 0
             while i < len(xops):
-                m = re.fullmatch(r'([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})<>?(?![<&(>])(.*)', xops[i][0], re.S)
+                m = re.fullmatch(r'([0-9]*|\{[A-Za-z_][A-Za-z0-9_]*\})<>?(?![<&(>])(.*)', xops[i][0], re.S)
                 if m and (m.group(2) or i + 1 < len(xops)):
                     f, fok = (m.group(2), xops[i][1]) if m.group(2) else xops[i + 1]
                     p = _abs(f, cur) if fok and f else None
                     if p:
-                        fdmap[m.group(1)] = p
+                        fdmap[m.group(1) or '0'] = p
                     i += 1 if m.group(2) else 2
                 else:
                     i += 1
@@ -2679,11 +2721,15 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     af.append((w.split('=', 1)[1], ok))
                 elif re.fullmatch(r'-a.+', w):
                     af.append((w[2:], ok))
-            xfiles, _xrest, xunknown = _redirect_inputs([o for o in words if o[0] not in herestrings], fdmap)
+            xfiles, xunknown = seg_stdin(words)
             if any(os.path.basename(w) in _SHELL_HEADS for w, _ok in xw):
                 xpaths = [_abs(f, cur) for f, fok in af + xfiles if fok and f] + piped_read_paths()
+                if not (af or xfiles or ps_in or (prior and prior[-1][1] == '|')) and '0' in fdmap:
+                    xpaths.append(fdmap['0'])  # 差し戻し 1 の P2-b: `exec <f` の後の入力を指定しない xargs は f を読む
                 if any(p and p in written and _text_danger(written[p]) for p in xpaths):
                     return True
+                if any(_text_danger(t) for t in ps_in):
+                    return True  # `< <(cat f) xargs … sh -c …`
                 if xunknown and any(_text_danger(t) for t in written.values()):
                     return True  # 決まらない fd (`<&N`) は、書いたファイルのどれかが危険なら危険
         if sc is not None:
@@ -2695,14 +2741,16 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                         written[p] = so_far + '\n' + seg_full
             all_ops = [o for o in _operands(args) if o[0] not in herestrings]
             # #481 / #487 / #493: `bash < f` の < f (`N< f` / `<>f` / `<&N` も) は実行するファイルの指定 (引数ではない)
-            in_files, ops, fd_unknown = _redirect_inputs(all_ops, fdmap)
+            # 差し戻し 1 の P2-a: 入力の指定は命令の前 (`< f bash`) も含めて seg_stdin の 1 か所 (xargs と同じ語の範囲)
+            in_files, fd_unknown = seg_stdin(words)
+            _f, ops, _u = _redirect_inputs(all_ops, fdmap)
             if head == 'git' and depth < _NESTED_MAX_DEPTH:
                 if any(_exec_value_danger(v, cur or cwd, anchors, known, depth) for v in _git_exec_values(args)):
                     return True
             if head in _SHELL_HEADS:
                 # #493: `bash <(cat f)` / `source <(cat f)` — 置換の出力がファイルとして実行される
                 if any(_text_danger(t) for w, _ in args if '<(' in w for t in _written_subst_texts(w, cur, written)) \
-                        or any(_text_danger(t) for t in procsubst_texts(words, cur)):
+                        or any(_text_danger(t) for t in procsubst_texts(words, cur)[0]):
                     return True
                 payload = None
                 raw_payload = None
@@ -2730,6 +2778,10 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                     # 標準入力から実行 (パイプ・ヒアドキュメント・here-string)
                     chain = []
                     read_paths = [_abs(f, cur) for f, fok in in_files if fok]  # #481: bash < f
+                    if not (in_files or ps_in or (prior and prior[-1][1] == '|')) and '0' in fdmap:
+                        read_paths.append(fdmap['0'])  # 差し戻し 1 の P2-b: `exec 0<f; bash` は f を実行する
+                    if any(_text_danger(t) for t in ps_in):
+                        return True  # 差し戻し 1 の P2-a: `< <(cat f) bash`
                     j = len(prior)
                     while j > 0 and prior[j - 1][1] == '|':
                         j -= 1

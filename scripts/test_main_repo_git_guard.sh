@@ -1990,7 +1990,7 @@ for c in "${_t54_ok_t[@]}"; do
 done
 
 echo ""
-echo "--- Test 55 (#493 P2 / §17.26): 書いたファイルを実行する別の書き方・主 checkout 出発の git の exec 系の値 ---"
+echo "--- Test 55 (#493 P2 / §17.26): 書いたファイルを実行する別の書き方 (命令の前の入力の指定・exec の fd 0 も)・主 checkout 出発の git の exec 系の値 ---"
 # P2-1 (cwd=W / W/scripts): 書いたファイル f の中身が置換・リダイレクト・パイプで命令になる形 (入力の指定は _redirect_inputs の 1 か所)
 _t55_deny_wt=(
   "${_t54_pre}"'bash -c "$(cat < f)"'
@@ -2029,6 +2029,33 @@ _t55_deny_wt=(
   "${_t54_pre}"'cat < f | xargs -I{} sh -c {}'
   "${_t54_pre}"'head f | xargs sh -c'
   "${_t54_pre}"'cat -- f | xargs -n1 bash -c'
+  # 差し戻し 1 の P2-a: 命令の前に置いた入力の指定 (シェルと xargs が segment の語全体を seg_stdin の 1 か所で読む)
+  "${_t54_pre}"'< f bash'
+  "${_t54_pre}"'0<f bash'
+  "${_t54_pre}"'<f sh'
+  "${_t54_pre}"'0<>f bash'
+  "${_t54_pre}"'<> f bash'
+  "${_t54_pre}"'0< f bash -s'
+  "${_t54_pre}"'true; < f bash'
+  "${_t54_pre}"'X=1 < f bash'
+  "${_t54_pre}"'exec 3<f; <&3 bash'
+  "${_t54_pre}"'exec 3<f; 0<&3 sh'
+  "${_t54_pre}"'<&$FD bash'
+  "${_t54_pre}"'< <(cat f) bash'
+  "${_t54_pre}"'< <(head f) sh'
+  "${_t54_pre}"'< f xargs -I{} sh -c {}'
+  "${_t54_pre}"'0<f xargs sh -c'
+  "${_t54_pre}"'< <(cat f) xargs -I{} sh -c {}'
+  # 差し戻し 1 の P2-b: exec で fd 0 を f にした後の、stdin を指定しないシェル・xargs
+  "${_t54_pre}"'exec 0<f; bash'
+  "${_t54_pre}"'exec 0< f; sh'
+  "${_t54_pre}"'exec < f; bash'
+  "${_t54_pre}"'exec <f; bash'
+  "${_t54_pre}"'exec 0<>f; bash'
+  "${_t54_pre}"'exec <>f; bash -s'
+  "${_t54_pre}"'exec < f; true; bash'
+  "${_t54_pre}"'exec <f; xargs -I{} sh -c {}'
+  "${_t54_pre}"'exec 0<f; xargs sh -c'
 )
 for c in "${_t55_deny_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
@@ -2072,6 +2099,18 @@ _t55_ok_wt=(
   "${_t54_pre}"'xargs -a f echo'
   "${_t54_pre}"'xargs echo < f'
   "${_t54_pre}"'cat f | xargs echo'
+  "${_t54_pre}"'< f cat'
+  "${_t54_pre}"'0<f head -n 3'
+  "${_t54_pre}"'< <(cat f) cat'
+  "${_t54_pre}"'exec 0<f; cat'
+  "${_t54_pre}"'exec <f; xargs echo'
+  "${_t54_pre}"'< f xargs echo'
+  'exec 3<README.md; <&3 cat'
+  'exec <README.md; bash -c "make test"'
+  '< README.md bash scripts/test.sh'
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''< f bash'
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''exec 0<f; bash'
+  "cat > f <<'EOF'"$'\n'"git log --oneline"$'\n'"EOF"$'\n''< <(cat f) bash'
   'bash scripts/test.sh'
   'bash -c "make test"'
   'git difftool -y'

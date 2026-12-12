@@ -2275,6 +2275,31 @@ _t56_deny_wt=(
   "${_t54_pre}"'read l <<< "$(cat f)"; ev''al "$l"'
   "${_t54_pre}"'v=$(cat f); ev''al "$v"'
   "${_t54_pre}"'for l in "$(cat f)"; do ev''al "$l"; done'
+  # 差し戻し 1 の 1: 自分の入力の指定は前段・複合命令・exec の fd 0 を置き換えない (合わせて見る)
+  "${_t54_pre}"'cat f | bash < /dev/stdin'
+  "${_t54_pre}"'cat f | bash < /dev/fd/0'
+  "${_t54_pre}"'cat f | bash 0< /proc/self/fd/0'
+  "${_t54_pre}"'cat f | bash <&0'
+  "${_t54_pre}"'cat f | { bash; } < /dev/stdin'
+  "${_t54_pre}"'cat f | xargs sh -c < /dev/stdin'
+  "${_t54_pre}"'cat f | cat < /dev/stdin | bash'
+  "${_t54_pre}"'exec <f; bash < /dev/stdin'
+  "${_t54_pre}"'{ bash < /dev/stdin; } < f'
+  # main も DENY (前段と自分の入力を合わせて見ていた。縮めない)
+  "${_t54_pre}"'cat f | bash < g'
+  "${_t54_pre}"'cat f | bash < /dev/null'
+  "${_t54_pre}"'cat f | { bash; } < g'
+  "${_t54_pre}"'cat f | (bash < g)'
+  # 差し戻し 1 の 2: ファイルより後ろの -s はファイルへの引数 (bash は f を実行する)
+  "${_t54_pre}"'bash f -s'
+  "${_t54_pre}"'bash f -xs'
+  "${_t54_pre}"'sh f -s'
+  "${_t54_pre}"'bash f a -s'
+  "${_t54_pre}"'bash -x f -s'
+  "${_t54_pre}"'bash f -s 0</dev/null'
+  # -s がファイルより前でも、ファイル引数の判定は落とさない (main も DENY)
+  "${_t54_pre}"'bash -s f'
+  "${_t54_pre}"'bash -s -- f'
 )
 for c in "${_t56_deny_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do

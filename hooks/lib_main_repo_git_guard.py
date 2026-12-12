@@ -2725,8 +2725,10 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
     """§17.23 B/C (ii): 文字列をシェルが実行する経路の中に、危険なものがあるか。経路に乗る文字列は _tokenize が拾った
     語・here-string の語 (parsed.herestrings)・ヒアドキュメントの本文 (parsed.heredocs) から取る (差し戻し 1 の 6)。
     #487 / #493 / #495 (§17.25〜§17.27): 同じコマンドで書いたファイル f の中身 (written) は、f を実行するすべての形で中身と
-    して見る。「segment の stdin が何か」を決めるのは stdin() の 1 か所で、順は 自分の入力の指定 (命令の前・後ろ・
-    `< <(…)`) → パイプの前段 (前段の出力 = output()) → 囲む複合命令のリダイレクト / パイプ → `exec` の fd 0。
+    して見る。「segment の stdin が何か」を決めるのは stdin() の 1 か所で、自分の入力の指定 (命令の前・後ろ・
+    `< <(…)`)・パイプの前段 (前段の出力 = output())・囲む複合命令 (全段) のリダイレクト / パイプ・`exec` の fd 0 を
+    どれかで置き換えずに全部合わせる (#495 差し戻し 1。`cat f | bash < /dev/stdin` の /dev/stdin は前段そのもの)。
+    シェルの -s は最初の operand より前のオプションにあるときだけ stdin から実行とみなし、ファイル引数の判定は残す。
     消費側はシェル (stdin・/dev/stdin・/dev/fd/N・ファイル引数)・xargs のシェル・source / `.`・置換 (bash -c / eval /
     here-string / 命令の位置)・read / mapfile / 代入 / for で f の中身を持った変数 (tainted) の参照。"""
     seg_index = {id(tok[1]): i for i, tok in enumerate(parsed.tokens) if tok[0] == 'seg'}
@@ -2807,6 +2809,23 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 i += 1
         return out
 
+    def _shell_opts_read_stdin(args):
+        """#495 差し戻し 1 の 2: シェル自身のオプション (最初の operand より前) に -s があるか。最初の operand より後ろの
+        -s (`bash f -s`) はスクリプトへの引数で、bash は f を実行する。入力の指定 (`0</dev/null`) は飛ばす。
+        `-o` / `-O` / `+o` / `+O` は値を 1 語取る。"""
+        n = 0
+        while n < len(args):
+            w = args[n][0]
+            if w in redir_set:
+                n += 2 if (_REDIR_BARE_ANY_RE.fullmatch(w) or _REDIR_IN_DUP_BARE_RE.fullmatch(w)) else 1
+                continue
+            if w == '--' or not re.match(r'[-+].', w):
+                return False
+            if re.fullmatch(r'-[abd-z]*s[abd-z]*', w):
+                return True
+            n += 2 if w in ('-o', '+o', '-O', '+O') else 1
+        return False
+
     def own_input(i, at=None):
         """segment 自身の入力の指定 (命令の前・後ろのどちらに置いても・`< <(…)` も)。(指定があるか, 中身の文字列)。
         at は相対パスを解く位置の segment (複合命令の閉じは、その segment より前に読むので最初の segment の位置)。"""
@@ -2816,24 +2835,24 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         return bool(fl or unk or ps), texts_of([_input_path(f, ok, cur) for f, ok in fl], unk) + ps
 
     def stdin(i, memo):
-        """segment i の stdin が書いたファイルに由来するときの中身の文字列。"""
+        """segment i の stdin が書いたファイルに由来するときの中身の文字列。
+        #495 差し戻し 1: 自分の入力の指定・パイプの前段・囲む複合命令 (全段) のリダイレクトとパイプ・exec の fd 0 は、どれかで
+        置き換えずに全部を合わせて見る (fail-closed)。`cat f | bash < /dev/stdin` の /dev/stdin は前段そのもので、自分の入力の
+        指定で前段を捨てると f の実行を見逃す。main が DENY にしていた範囲 (前段と自分の入力を合わせて見る) も縮めない。"""
         if not written:
             return []
         if ('in', i) in memo:
             return memo[('in', i)]
         memo[('in', i)] = []
-        has, out = own_input(i)
-        if not has and feeds.get(i):
-            has, out = True, [t for j in feeds[i] for t in output(j, memo)]
-        for redir_idx, feed, first in ([] if has else outer.get(i, [])):
+        out = list(own_input(i)[1])
+        out += [t for j in feeds.get(i, []) for t in output(j, memo)]
+        for redir_idx, feed, first in outer.get(i, []):
             if redir_idx is not None:
-                has, out = own_input(redir_idx, first)
-            if not has and feed:
-                has, out = True, [t for j in feed for t in output(j, memo)]
-            if has:
-                break
-        if not has and '0' in fdmap:
-            out = texts_of([fdmap['0']], False)
+                out += own_input(redir_idx, first)[1]
+            out += [t for j in feed for t in output(j, memo)]
+        if '0' in fdmap:
+            out += texts_of([fdmap['0']], False)
+        out = list(dict.fromkeys(out))
         memo[('in', i)] = out
         return out
 
@@ -3054,19 +3073,20 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
                 if danger(derived(raw_payload, i, memo)):
                     return True
             file_fd = _dev_fd(ops[0][0]) if ops else None
-            reads_stdin = any(re.fullmatch(r'-[abd-z]*s[abd-z]*', w) for w, _ in args) and head not in ('source', '.')
+            reads_stdin = head not in ('source', '.') and _shell_opts_read_stdin(args)
             if payload is not None:
                 if depth < _NESTED_MAX_DEPTH and _departure_deny(payload, anchors, known, cur or '', depth + 1, True):
                     return True
             elif file_fd not in (None, '0'):
                 if danger(fd_texts(i, file_fd, memo)):
                     return True  # #495: `bash /dev/fd/3 3<f`
-            elif file_fd is None and not reads_stdin and (head in ('source', '.') or ops):
-                # ファイルを実行: 同じコマンドで書いたファイルなら、書いた側の文字列を見る
+            elif file_fd is None and (head in ('source', '.') or ops):
+                # ファイルを実行: 同じコマンドで書いたファイルなら、書いた側の文字列を見る。#495 差し戻し 1 の 2: -s があっても
+                # この判定は落とさない (`bash -s f` は main も DENY。`bash f -s` の -s は f への引数で、bash は f を実行する)
                 fp = _input_path(ops[0][0], ops[0][1], cur) if ops else None
                 if fp and fp in written and _text_danger(written[fp]):
                     return True
-            else:
+            if payload is None and (file_fd == '0' or reads_stdin or (not ops and head not in ('source', '.'))):
                 # 標準入力から実行 (パイプ・複合命令・exec・ヒアドキュメント・here-string。#495: /dev/stdin も)
                 if danger(stdin(i, memo)):
                     return True

@@ -2385,11 +2385,14 @@ def _git_exec_values(args, env=None):
     入口: rebase -x / --exec・bisect run・submodule foreach・filter-branch の各 filter・difftool -x / --extcmd・
     `-c key=value` (_EXEC_CONFIG_KEY_RE のキー・`!` の alias)・同じコマンドの `git config` (どの書き方・ファイル指定でも)・
     `--config-env=<key>=<VAR>` (VAR は env から)・env (前置き・export・代入。_EXEC_ENV_NAMES・GIT_CONFIG_*)。
-    env は名前 -> (値, 決まるか) (呼び出し側が _git_env で作る)。"""
+    env は名前 -> (値, 決まるか) (呼び出し側が _git_env で作る)。
+    #495 差し戻し 1 (§17.28.4): 返り値は (値, 決まるか, env の入口か) の列。env の入口 = env の名前・GIT_CONFIG_*・
+    --config-env (main が値を見ていなかった入口。T での外から来た変数の読み方だけが違う。_exec_value_text)。"""
     env = env or {}
     call = _git_effective_dir(args, None)
     out = []
-    _env_exec_values(env, out)
+    env_out = []
+    _env_exec_values(env, env_out)
     n_pre = len(args) - len(call.rest_words) - (1 if call.sub else 0)
     i = 0
     while i < max(n_pre, 0):
@@ -2407,7 +2410,7 @@ def _git_exec_values(args, env=None):
             spec, sok = (w.split('=', 1)[1], ok) if '=' in w else (args[i + 1] if i + 1 < len(args) else ('', False))
             key, _eq, var = spec.rpartition('=')
             val, vok = env.get(var, ('', False)) if sok and _NAME_RE.fullmatch(var or '') else ('', False)
-            _config_pair_exec(key, sok, val if vok else '$' + (var or '_'), vok, out)
+            _config_pair_exec(key, sok, val if vok else '$' + (var or '_'), vok, env_out)
             i += 1 if '=' in w else 2
             continue
         i += 1
@@ -2460,7 +2463,7 @@ def _git_exec_values(args, env=None):
                     out.append((m.group(1), call.rest_words[i][1]))
                 elif i + 1 < len(rest):
                     out.append((rest[i + 1], call.rest_words[i + 1][1]))
-    return out
+    return [(v, ok, False) for v, ok in out] + [(v, ok, True) for v, ok in env_out]
 
 
 def _git_env(words, k, cmd_env):
@@ -2485,9 +2488,107 @@ def _command_env(parsed):
     return env
 
 
-def _exec_value_unresolved(text, ok):
-    """#495 (§17.28.4): 値が決まらない (変数・置換が残る。引用された cat ヒアドキュメントの置換は本文に置き換えた後で)。"""
-    return not ok and bool(re.search(r'[$`]', _expand_rule_substs(text)))
+# #495 差し戻し 1 (§17.28.4): 値の中の変数の参照 (`$NAME`・`${NAME…}`。`${#NAME}` / `${!NAME}` / 配列の添字も)
+_VALUE_VAR_REF_RE = re.compile(r'\$(?:\{[#!]?([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))')
+# 同じコマンドで変数に「決まらない値」を入れる命令 (語の名前を定義する)。source / . / eval は何を定義するか読めない
+_DEFINE_HEADS = frozenset({'read', 'mapfile', 'readarray', 'printf', 'for', 'select', 'getopts'})
+_DEFINE_ANY_HEADS = frozenset({'source', '.', 'eval'})
+
+
+def _command_unresolved_names(parsed, cwd):
+    """#495 差し戻し 1 (§17.28.4): 同じコマンドの中で「決まらない形で作られた値」を持つ変数の名前。(名前の集合, 何でもありうるか)。
+    - 代入 (`X=…` / export / declare … / 命令の前置き) の値が置換 (`$(…)`・`` `…` ``・`<(…)`) を含むか、この集合の変数を参照する
+      (2 段以上の `a=$(…); b="$a"` も追う)。外から来た変数だけを参照する代入 (`K="$HOME/.ssh/k"`) は入れない
+    - read / mapfile / readarray / printf -v / for / select / getopts が定義しうる名前 (語のうち名前の形のもの全部 = 多めに数える。
+      mapfile / readarray は既定の MAPFILE も)
+    - source / . / eval があれば、何を定義するか読めないので「何でもありうる」。ただし plan.sh pull が書く形の `.crewvia-env`
+      (_crewvia_env_only_exports。CREWVIA_* の export だけ) は CREWVIA_* だけを定義する
+    - `declare` / `typeset` / `local` の `-n` (nameref。参照先の値になる) があれば「何でもありうる」
+    位置は問わない (git より後ろの定義も数える = 破壊的がありうる側)。
+    返り値の 3 つ目は、同じコマンドの代入の値 (名前 -> 書いた値の列。_inherited_env_text が外から来た変数と取り違えないため)。"""
+    names, assigns, any_def = set(), [], False
+    for words, _sep, cur in _walk_segments(parsed, cwd):
+        k = 0
+        while k < len(words) and _ASSIGN_RE.match(words[k][0]):
+            assigns.append(tuple(words[k][0].split('=', 1)) + (words[k][1],))
+            k += 1
+        for name, val, ok in _assignments(words):
+            assigns.append((name, val, ok))
+        sc = _seg_command(words)
+        if sc is None:
+            continue
+        head, args, _k = sc
+        if head in ('declare', 'typeset', 'local') and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', w) for w, _ok in args):
+            any_def = True
+        if head in _DEFINE_ANY_HEADS:
+            target = args[0][0] if args else ''
+            if (head in ('source', '.') and len(args) == 1 and args[0][1] and os.path.basename(target) == _CREWVIA_ENV_NAME
+                    and cur and _crewvia_env_only_exports(os.path.dirname(os.path.join(cur, target)))):
+                with open(os.path.join(cur, target), encoding='utf-8') as f:
+                    names.update(re.findall(r'CREWVIA_[A-Z0-9_]+', f.read()))
+            else:
+                any_def = True
+        elif head in _DEFINE_HEADS:
+            names.update(w for w, _ok in args if _NAME_RE.fullmatch(w))
+            if head in ('mapfile', 'readarray'):
+                names.add('MAPFILE')
+            if head == 'read':
+                names.add('REPLY')
+    defs = {}
+    for name, val, _ok in assigns:
+        defs.setdefault(name, []).append(val)
+    changed = True
+    while changed:
+        changed = False
+        for name, val, ok in assigns:
+            if name not in names and not ok and _exec_value_unresolved(val, ok, (names, any_def, defs)):
+                names.add(name)
+                changed = True
+    return names, any_def, defs
+
+
+def _exec_value_unresolved(text, ok, unres):
+    """#495 (§17.28.4) 差し戻し 1: 値が「同じコマンドの中で決まらない形で作られた」か (破壊的がありうる側に倒す値)。
+    置換 (`$(…)`・`` `…` ``・`<(…)`。引用された cat ヒアドキュメントの置換は本文に置き換えた後で) を含むか、
+    unres (_command_unresolved_names の結果) の変数を参照するか。外から来た変数 (このコマンドで定義していない `$EDITOR` /
+    `$PAGER` / `$HOME` / `$KEY`。起動時の環境の値で、Bash の呼び出しをまたいで持ち越せない) を含むだけなら False
+    (main と同じく値を評価器・_shell_value_may_destroy に通す)。"""
+    if ok:
+        return False
+    text = _expand_rule_substs(text)
+    if '`' in text or '$(' in text or '<(' in text:
+        return True
+    # 位置・特殊パラメータ (`$1`・`$@`・`${1}`。`set --` / 関数の引数で同じコマンドが決める) と間接参照 (`${!n}`) は追わない
+    if re.search(r'\$(?:[0-9@*#?$!-]|\{[0-9@*#?$!-]|\{!)', text):
+        return True
+    names, any_def, _defs = unres
+    for m in _VALUE_VAR_REF_RE.finditer(text):
+        if any_def or (m.group(1) or m.group(2)) in names:
+            return True
+    return False
+
+
+def _inherited_env_text(text, defs, seen=()):
+    """#495 差し戻し 1 (§17.28.4): 値の中の外から来た変数 (このコマンドで定義していない) を、起動時の環境の値 (このコマンドで
+    決められない・持ち越せない) として語から外した文字列。`${NAME:-word}` 等は word を残す (書いた文字列は実行されうる)。
+    同じコマンドで代入する名前 (defs。`v="git <V> $X"` のように値が決まらなくても書いた文字列を持つ) は、書いた値 (の中の
+    外から来た変数も外した形。複数の代入は全部を ` ; ` でつなぐ) に置き換える。`PAGER="$PAGER"` の右辺のような自分自身は外す。
+    位置・特殊パラメータと `${!…}` は _exec_value_unresolved が先に DENY にするので、ここには来ない。"""
+    def value_of(name):
+        if name in defs and name not in seen:
+            return ' ; '.join(_inherited_env_text(v, defs, seen + (name,)) for v in defs[name])
+        return None
+
+    def brace(m):
+        body = m.group(1)
+        op = re.match(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?(?:(:?[-=+?])(.*))?$', body, re.S)
+        if not op:
+            return m.group(0)  # `${X#…}` / `${X/…}` 等は外さない (先頭の語が決まらない側)
+        val = value_of(op.group(1))
+        word = _inherited_env_text(op.group(3), defs, seen) if op.group(2) else ''
+        return ' ; '.join(t for t in (val, word) if t) if val is not None else word
+    text = re.sub(r'\$\{([^{}]*)\}', brace, text)
+    return re.sub(r'\$([A-Za-z_][A-Za-z0-9_]*)', lambda m: value_of(m.group(1)) or '', text)
 
 
 def _exec_value_danger(text, cur, anchors, known, depth):
@@ -2503,23 +2604,44 @@ def _exec_values_deny(command, anchors, known, cwd, depth=0, from_main=False):
     #493 (§17.26): from_main (出発点が主 checkout) のときは、値を alias の shell の値と同じ見方 (_shell_value_may_destroy =
     破壊的 git の語・結び付け・破壊的がありうる git) で読む (T では値の中の git がそのまま主 checkout で動く)。
     #495 (§17.28): 値は _git_exec_values の 1 か所から (env の前置き・export・GIT_CONFIG_*・--config-env・config の各書き方も)。
-    決まらない値 (変数・置換が追えない) は、出発点が T でも W でも破壊的がありうる側 (DENY)。"""
+    同じコマンドの中で決まらない形で作られた値 (置換・read・source の後の変数 …。_exec_value_unresolved) は、出発点が T でも
+    W でも破壊的がありうる側 (DENY)。外から来た変数を含むだけの値は main と同じく評価器・_shell_value_may_destroy に通す
+    (差し戻し 1)。加えて、外から来た変数を語から外した形 (_inherited_env_text) でも同じ評価に通し、どちらかが危険なら DENY
+    (`"$X && cd <UP> && git …"` の決まった後ろを、先頭の語が決まらないことで見失わない)。T の env の入口 (main は値を
+    見ていなかった) だけは外した形だけで読む (`GIT_PAGER="$PAGER" git log` の `$PAGER` を「先頭の語が決まらない git」と読まない)。"""
     lk = _local_known(command, known)
     parsed = _tokenize(command, lk)
     if not parsed.ok:
         return False
     cmd_env = _command_env(parsed)
+    unres = _command_unresolved_names(parsed, cwd)
+    # 同じコマンドの中で決まらない形で作った値かは、同じコマンドの代入を展開しない語で見る (`declare -n P=v` の P は
+    # _local_known が文字列 `v` に解いてしまう。source / eval の後の `$P` も展開前の語で見る)
+    raw = _tokenize(command, known) if lk != known else parsed
+    if raw.ok:
+        raw_env = _command_env(raw)
+        for words, _sep, _cur in _walk_segments(raw, cwd):
+            sc = _seg_command(words)
+            if sc is not None and sc[0] == 'git' and any(
+                    _exec_value_unresolved(v, vok, unres)
+                    for v, vok, _e in _git_exec_values(sc[1], _git_env(words, sc[2], raw_env))):
+                return True
     for words, _sep, cur in _walk_segments(parsed, cwd):
         sc = _seg_command(words)
         if sc is None or sc[0] != 'git':
             continue
-        for v, vok in _git_exec_values(sc[1], _git_env(words, sc[2], cmd_env)):
-            if _exec_value_unresolved(v, vok):
+        for v, vok, via_env in _git_exec_values(sc[1], _git_env(words, sc[2], cmd_env)):
+            if _exec_value_unresolved(v, vok, unres):
                 return True
+            text = _expand_rule_substs(v)
+            dropped = None if vok else _inherited_env_text(text, unres[2])
             if from_main:
-                if _shell_value_may_destroy(_expand_rule_substs(v), lk):
+                if not (via_env and not vok) and _shell_value_may_destroy(text, lk):
                     return True
-            elif _exec_value_danger(v, cur or cwd, anchors, lk, depth):
+                if dropped is not None and _shell_value_may_destroy(dropped, lk):
+                    return True
+            elif _exec_value_danger(v, cur or cwd, anchors, lk, depth) or (
+                    dropped is not None and _exec_value_danger(dropped, cur or cwd, anchors, lk, depth)):
                 return True
     return False
 
@@ -3087,6 +3209,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
 
     so_far_words = []
     cmd_env = _command_env(parsed)  # #495 (§17.28.2): 同じコマンドの export / 代入 (git に渡る env)
+    unres = _command_unresolved_names(parsed, cwd)  # #495 差し戻し 1 (§17.28.4): 同じコマンドで決まらない形で作った変数
 
     for words, _sep, cur in _walk_segments(parsed, cwd):
         i = seg_index[id(words)]
@@ -3188,9 +3311,12 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         # #481 / #487 / #493: `bash < f` の < f (`N< f` / `<>f` / `<&N` も) は実行するファイルの指定 (引数ではない)
         _f, ops, _u = _redirect_inputs(all_ops, fdmap)
         if head == 'git' and depth < _NESTED_MAX_DEPTH:
-            # #495 (§17.28): 値は _git_exec_values の 1 か所から (env の前置き・同じコマンドの export も)。決まらない値は危険の側
-            if any(_exec_value_unresolved(v, vok) or _exec_value_danger(v, cur or cwd, anchors, known, depth)
-                   for v, vok in _git_exec_values(args, _git_env(hw, _k, cmd_env))):
+            # #495 (§17.28): 値は _git_exec_values の 1 か所から (env の前置き・同じコマンドの export も)。同じコマンドの中で
+            # 決まらない形で作った値は危険の側。外から来た変数を含むだけの値は評価器に通す (差し戻し 1)
+            if any(_exec_value_unresolved(v, vok, unres) or _exec_value_danger(v, cur or cwd, anchors, known, depth)
+                   or (not vok and _exec_value_danger(_inherited_env_text(_expand_rule_substs(v), unres[2]),
+                                                      cur or cwd, anchors, known, depth))
+                   for v, vok, _via_env in _git_exec_values(args, _git_env(hw, _k, cmd_env))):
                 return True
         if head == 'for' and len(args) > 2 and args[1][0] == 'in':
             taint([args[0][0]], [t for w, _ in args[2:] for t in derived(w, i, memo)])

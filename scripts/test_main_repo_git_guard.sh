@@ -2408,8 +2408,22 @@ _t57_deny_t=(
   "GIT_CONFIG_PARAMETERS=\"'core.pager'='$_t57_co'\" git log"
   "P='$_t57_co' git --config-env=core.pager=P log"
   "export P='$_t57_co'; git --config-env=core.pager=P log"
-  'git --config-env=core.pager=UNKNOWN_VAR log'
-  'GIT_PAGER="$UNK" git log'
+  # 同じコマンドの中で決まらない形で作った値 (差し戻し 1: 外から来た変数だけの値は下の OK 側)
+  'v=$(cat f); GIT_PAGER="$v" git log'
+  'export P=$(cat f); GIT_PAGER="$P" git log'
+  'export P=$(cat f); git --config-env=core.pager=P log'
+  'GIT_PAGER="$(cat f)" git log'
+  'read v < f; GIT_PAGER="$v" git log'
+  'mapfile -t a < f; GIT_PAGER="${a[0]}" git log'
+  'source ./x.sh; GIT_PAGER="$P" git log'
+  'a=$(cat f); b="$a"; GIT_SSH_COMMAND="ssh $b" git fetch'
+  'GIT_PAGER="${X:-git checkout -b y}" git log'
+  'GIT_PAGER="$X; git checkout -b y" git log'
+  'v="git checkout -b $X"; GIT_PAGER="$v" git log'
+  'set -- "$(cat f)"; GIT_PAGER="$1" git log'
+  'f() { GIT_PAGER="$1" git log; }; f "$(cat x)"'
+  'v=$(cat f); n=v; GIT_PAGER="${!n}" git log'
+  'v=$(cat f); declare -n P=v; GIT_PAGER="$P" git log'
   # 3. 表に足したキー
   "git config interactive.diffFilter '$_t57_co' && git add -p"
   "git config set gpg.program '$_t57_co' && git log"
@@ -2447,9 +2461,24 @@ _t57_deny_wt=(
   "P='$_t57_up' git --config-env=core.pager=P log"
   "P='$_t57_up' git --config-env core.pager=P log"
   "export P='$_t57_up'; git --config-env=core.pager=P log"
-  'git --config-env=core.pager=UNKNOWN_VAR log'
-  'GIT_PAGER="$UNK" git log'
-  'git -c core.pager="$UNK" log'
+  # 同じコマンドの中で決まらない形で作った値 (置換・read・mapfile・source の後・置換を持つ変数を参照する変数)
+  'v=$(cat f); GIT_PAGER="$v" git log'
+  'export P=$(cat f); GIT_PAGER="$P" git log'
+  'export P=$(cat f); git --config-env=core.pager=P log'
+  'GIT_PAGER="$(cat f)" git log'
+  'git -c core.pager="$(cat f)" log'
+  'read v < f; git -c core.pager="$v" log'
+  'read v < f; git rebase -x "$v" HEAD~2'
+  'mapfile -t a < f; GIT_PAGER="${a[0]}" git log'
+  'source ./x.sh; GIT_PAGER="$P" git log'
+  'a=$(cat f); b="$a"; git -c core.editor="$b" commit'
+  'set -- "$(cat f)"; GIT_PAGER="$1" git log'
+  'v=$(cat f); n=v; GIT_PAGER="${!n}" git log'
+  'v=$(cat f); declare -n P=v; GIT_PAGER="$P" git log'
+  # 外から来た変数が先頭でも、決まった後ろが主 checkout へ戻る形 (外から来た変数を語から外した形でも評価する)
+  "GIT_PAGER=\"\$X && $_t57_up\" git log"
+  "Q=\"\$X && $_t57_up\" git --config-env=core.pager=Q log"
+  "v=\"$_t57_up \$X\"; git -c core.pager=\"\$v\" log"
   "git -c interactive.diffFilter='$_t57_up' add -p"
   "git -c gpg.program='$_t57_up' commit -S"
   "git -c gpg.ssh.program='$_t57_up' commit -S"
@@ -2499,6 +2528,19 @@ _t57_ok_t=(
   'git subtree -h'
   'git subtree --help'
   'git subtree -q -h'
+  # 差し戻し 1: 外から来た変数 (このコマンドで定義していない) を含むだけの値 (env の入口)
+  'GIT_PAGER="$PAGER" git log'
+  'PAGER="$PAGER" git log'
+  'GIT_PAGER="${PAGER:-less}" git log'
+  'GIT_PAGER="$PAGER" git -C . log'
+  'GIT_SSH_COMMAND="ssh -i $HOME/.ssh/k" git fetch'
+  'GIT_SSH_COMMAND="ssh -i ~/.ssh/$K" git fetch'
+  'GIT_SSH_COMMAND="ssh -i $KEY" git fetch'
+  'GIT_PAGER="$UNK" git log'
+  'git --config-env=core.pager=UNKNOWN_VAR log'
+  'K="$HOME/.ssh/k"; GIT_SSH_COMMAND="ssh -i $K" git fetch'
+  'export PAGER="$PAGER"; git log'
+  'Q="ssh -i $HOME/.ssh/k" git --config-env=core.sshCommand=Q fetch'
 )
 for c in "${_t57_ok_t[@]}"; do
   for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
@@ -2527,6 +2569,35 @@ _t57_ok_wt=(
   'export GIT_EDITOR=true; git commit -m x'
   "git -c alias.t='!cd \"\$GIT_PREFIX\" && make test' t"
   'git subtree -h'
+  # 差し戻し 1: 外から来た変数を含むだけの値は main と同じく評価器に通す (W では OK)
+  'GIT_PAGER="$PAGER" git log'
+  'PAGER="$PAGER" git log'
+  'GIT_PAGER="${PAGER:-less}" git log'
+  'GIT_PAGER="$PAGER" git -C . log'
+  'GIT_SSH_COMMAND="ssh -i $HOME/.ssh/k" git fetch'
+  'GIT_SSH_COMMAND="ssh -i ~/.ssh/$K" git fetch'
+  'GIT_SSH_COMMAND="ssh -i $KEY" git fetch'
+  'git -c core.editor="$EDITOR" commit'
+  'GIT_EDITOR="$EDITOR" git commit'
+  'GIT_EDITOR="${EDITOR:-vim}" git commit'
+  'VISUAL="$EDITOR" git commit'
+  'EDITOR="$VISUAL" git commit'
+  'export EDITOR="$VISUAL"; git commit'
+  'git -c core.editor="${VISUAL:-vim}" commit'
+  'git -c core.pager="$PAGER" log'
+  'git config --global core.editor "$EDITOR"'
+  'git config --global core.pager "$PAGER"'
+  'GIT_EDITOR="$EDITOR" git rebase --continue'
+  'git rebase -x "make test $ARGS" HEAD~2'
+  'git rebase -x "pytest -q $F" HEAD~2'
+  'git difftool -x "$DIFF" HEAD'
+  'git -c core.sshCommand="ssh -i $KEY" fetch'
+  'git -c core.pager="$UNK" log'
+  'GIT_PAGER="$UNK" git log'
+  'git --config-env=core.pager=UNKNOWN_VAR log'
+  'export PAGER="$PAGER"; git log'
+  'Q="ssh -i $HOME/.ssh/k" git --config-env=core.sshCommand=Q fetch'
+  'K="$HOME/.ssh/k"; GIT_SSH_COMMAND="ssh -i $K" git fetch'
 )
 for c in "${_t57_ok_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do

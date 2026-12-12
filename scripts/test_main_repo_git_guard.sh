@@ -2186,6 +2186,197 @@ for c in "${_t55_ok_t[@]}"; do
   done
 done
 
+echo "--- Test 56 (#495 / §17.27): 書いたファイルを実行する残りの形 (segment の stdin を 1 か所で決める: 前段・複合命令・fd の複製・/dev/stdin・置換の中の変数・暗黙の stdin・読み込みの変数) ---"
+_t56_deny_wt=(
+  # 1. パイプの前段の入力がプロセス置換
+  "${_t54_pre}"'< <(cat f) cat | bash'
+  "${_t54_pre}"'cat <(cat f) | bash'
+  "${_t54_pre}"'cat <(cat f) <(echo) | sh'
+  "${_t54_pre}"'< <(cat f) cat | xargs sh -c'
+  "${_t54_pre}"'cat <(cat f) | xargs -I{} sh -c {}'
+  "${_t54_pre}"'cat < <(cat f) | bash'
+  # 2. 前段の `<& 3` (空白あり)
+  "${_t54_pre}"'exec 3<f; <& 3 cat | bash'
+  "${_t54_pre}"'exec 3<f; <& 3 cat | xargs sh -c'
+  "${_t54_pre}"'exec 3<f; 0<& 3 cat | bash'
+  "${_t54_pre}"'exec 3<f; bash <& 3'
+  "${_t54_pre}"'exec 3<f; cat <& 3 | bash'
+  # 3. 出力向きの書き方で複製した fd 0
+  "${_t54_pre}"'exec 3<f; exec 0>&3; bash'
+  "${_t54_pre}"'exec 3<f; exec 0>& 3; bash'
+  "${_t54_pre}"'exec 3<f; exec 0>&3; xargs sh -c'
+  "${_t54_pre}"'exec 3<f; bash 0>&3'
+  "${_t54_pre}"'exec 3<f 0>&3; sh'
+  "${_t54_pre}"'exec 3<f; cat 0>&3 | bash'
+  # 4. グループ・サブシェル・複合命令のリダイレクト
+  "${_t54_pre}"'{ sh; } 0<f'
+  "${_t54_pre}"'{ bash; } < f'
+  "${_t54_pre}"'(bash) < f'
+  "${_t54_pre}"'(bash) 0<f'
+  "${_t54_pre}"'( true; bash ) <f'
+  "${_t54_pre}"'(cd scripts && bash) < f'
+  # `case` の型の `)` が周りの複合命令を閉じない
+  "${_t54_pre}"'while read l; do case x in y) ;; *) ev''al "$l";; esac; done < f'
+  "${_t54_pre}"'case x in x) bash;; esac < f'
+  "${_t54_pre}"'{ case x in x) true;; esac; bash; } < f'
+  "${_t54_pre}"'(case x in x) bash;; esac) < f'
+  "${_t54_pre}"'{ { bash; }; } < f'
+  "${_t54_pre}"'if true; then bash; fi < f'
+  "${_t54_pre}"'{ cat; } < f | bash'
+  "${_t54_pre}"'(cat f) | bash'
+  "${_t54_pre}"'{ cat f; } | sh'
+  "${_t54_pre}"'cat f | { true; bash; }'
+  "${_t54_pre}"'cat f | (true; bash)'
+  "${_t54_pre}"'{ xargs sh -c; } < f'
+  "${_t54_pre}"'(bash) < <(cat f)'
+  "${_t54_pre}"'{ bash /dev/fd/3; } 3<f'
+  # 5. 実行するファイルの引数が stdin / fd
+  "${_t54_pre}"'bash /dev/stdin < f'
+  "${_t54_pre}"'bash /dev/fd/0 < f'
+  "${_t54_pre}"'bash /dev/fd/3 3<f'
+  "${_t54_pre}"'bash /proc/self/fd/3 3< f'
+  "${_t54_pre}"'source /dev/stdin < f'
+  "${_t54_pre}"'. /dev/fd/3 3<f'
+  "${_t54_pre}"'exec 3<f; bash /dev/fd/3'
+  "${_t54_pre}"'cat f | bash /dev/stdin'
+  "${_t54_pre}"'bash -s -- a < f'
+  # 6. 置換の中のパスが変数
+  "${_t54_pre}"'bash -c "$(cat "$PWD/f")"'
+  "${_t54_pre}"'bash -c "$(cat ${PWD}/f)"'
+  "${_t54_pre}"'ev''al "$(cat "$X/f")"'
+  "${_t54_pre}"'bash < "$PWD/f"'
+  "${_t54_pre}"'bash "$PWD/f"'
+  # 7. 暗黙の stdin を読むコマンド経由
+  "${_t54_pre}"'exec <f; cat | bash'
+  "${_t54_pre}"'exec <f; bash -c "$(cat)"'
+  "${_t54_pre}"'< f bash -c "$(cat)"'
+  "${_t54_pre}"'ev''al "$(cat)" < f'
+  "${_t54_pre}"'exec <f; ev''al "$(head -n 3)"'
+  "${_t54_pre}"'exec <f; $(cat)'
+  "${_t54_pre}"'exec <f; bash <(cat)'
+  "${_t54_pre}"'{ ev''al "$(cat)"; } < f'
+  "${_t54_pre}"'cat f | ev''al "$(cat)"'
+  # 8. 読み込みのループ・変数
+  "${_t54_pre}"'while read l; do ev''al "$l"; done < f'
+  "${_t54_pre}"'while IFS= read -r l; do bash -c "$l"; done < f'
+  "${_t54_pre}"'while read -r l; do $l; done < f'
+  "${_t54_pre}"'cat f | while read l; do ev''al "$l"; done'
+  "${_t54_pre}"'while read l; do ev''al "$l"; done < <(cat f)'
+  "${_t54_pre}"'read l < f; ev''al "$l"'
+  "${_t54_pre}"'read -r a b < f; ev''al "$a $b"'
+  "${_t54_pre}"'read < f; ev''al "$REPLY"'
+  "${_t54_pre}"'exec 3<f; read -u 3 l; ev''al "$l"'
+  "${_t54_pre}"'exec <f; read l; ev''al "$l"'
+  "${_t54_pre}"'mapfile -t a < f; ev''al "${a[0]}"'
+  "${_t54_pre}"'mapfile -t a < f; ev''al "${a[@]}"'
+  "${_t54_pre}"'readarray a < f; bash -c "${a[0]}"'
+  "${_t54_pre}"'read l < f; bash <<< "$l"'
+  "${_t54_pre}"'read l < f; echo "$l" | bash'
+  "${_t54_pre}"'read l <<< "$(cat f)"; ev''al "$l"'
+  "${_t54_pre}"'v=$(cat f); ev''al "$v"'
+  "${_t54_pre}"'for l in "$(cat f)"; do ev''al "$l"; done'
+  # 差し戻し 1 の 1: 自分の入力の指定は前段・複合命令・exec の fd 0 を置き換えない (合わせて見る)
+  "${_t54_pre}"'cat f | bash < /dev/stdin'
+  "${_t54_pre}"'cat f | bash < /dev/fd/0'
+  "${_t54_pre}"'cat f | bash 0< /proc/self/fd/0'
+  "${_t54_pre}"'cat f | bash <&0'
+  "${_t54_pre}"'cat f | { bash; } < /dev/stdin'
+  "${_t54_pre}"'cat f | xargs sh -c < /dev/stdin'
+  "${_t54_pre}"'cat f | cat < /dev/stdin | bash'
+  "${_t54_pre}"'exec <f; bash < /dev/stdin'
+  "${_t54_pre}"'{ bash < /dev/stdin; } < f'
+  # main も DENY (前段と自分の入力を合わせて見ていた。縮めない)
+  "${_t54_pre}"'cat f | bash < g'
+  "${_t54_pre}"'cat f | bash < /dev/null'
+  "${_t54_pre}"'cat f | { bash; } < g'
+  "${_t54_pre}"'cat f | (bash < g)'
+  # 差し戻し 1 の 2: ファイルより後ろの -s はファイルへの引数 (bash は f を実行する)
+  "${_t54_pre}"'bash f -s'
+  "${_t54_pre}"'bash f -xs'
+  "${_t54_pre}"'sh f -s'
+  "${_t54_pre}"'bash f a -s'
+  "${_t54_pre}"'bash -x f -s'
+  "${_t54_pre}"'bash f -s 0</dev/null'
+  # -s がファイルより前でも、ファイル引数の判定は落とさない (main も DENY)
+  "${_t54_pre}"'bash -s f'
+  "${_t54_pre}"'bash -s -- f'
+)
+for c in "${_t56_deny_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    _cmd="$c"
+    # W/scripts では前段の f の中身の相対の戻りが 1 段深い
+    [ "$d" = "$_CWD_WT" ] || _cmd="${c/..\/..\/..\/.. &&/..\/..\/..\/..\/.. &&}"
+    STDOUT=$(_run_cwd "$_cmd" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#495): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+# 日常の形は OK のまま (書いたファイルが危険でも実行しない形・無害な中身・書いていないファイル)
+_t56_ok_wt=(
+  "${_t54_pre}"'cat <(cat f)'
+  "${_t54_pre}"'cat <(cat f) | grep x'
+  "${_t54_pre}"'< <(cat f) cat | head'
+  "${_t54_pre}"'{ cat; } < f'
+  "${_t54_pre}"'(head -n 3) < f'
+  "${_t54_pre}"'while read l; do echo "$l"; done < f'
+  "${_t54_pre}"'mapfile -t a < f; echo "${a[@]}"'
+  "${_t54_pre}"'read l < f; echo "$l"'
+  "${_t54_pre}"'exec <f; cat'
+  "${_t54_pre}"'echo hi | bash'
+  # 書いていないファイルを読むループ・複合命令 (閉じのリダイレクトは外の位置で解く)
+  "${_t54_pre}"'while read l; do ev''al "$l"; done < list'
+  "${_t54_pre}"'while read -r l; do $l; done < list'
+  "${_t54_pre}"'{ bash; } < list'
+  "${_t54_pre}"'(cd scripts && bash) < list'
+  'exec </dev/null; bash scripts/test.sh'
+  'exec 3>&1; bash scripts/test.sh'
+  'exec 0<&-; bash scripts/test.sh'
+  'exec >log 2>&1; bash scripts/test.sh'
+  '{ make test; } 2>&1 | tee log'
+  '(cd scripts && bash test.sh)'
+  'while read l; do echo "$l"; done < list'
+  'while read l; do ev''al "$l"; done < list'
+  'mapfile -t a < list; echo "${a[@]}"'
+  'echo hi | bash'
+  '< list xargs echo'
+  'bash -c "$(cat "$PWD/scripts/test.sh")"'
+  'bash /dev/stdin < scripts/test.sh'
+  'bash scripts/test.sh'
+  'bash -c "make test"'
+)
+for _body in "make test" "git log --oneline"; do
+  _p="cat > f <<'EOF'"$'\n'"$_body"$'\n'"EOF"$'\n'
+  _t56_ok_wt+=(
+    "${_p}"'< <(cat f) cat | bash'
+    "${_p}"'cat <(cat f) | xargs sh -c'
+    "${_p}"'exec 3<f; <& 3 cat | bash'
+    "${_p}"'exec 3<f; exec 0>&3; bash'
+    "${_p}"'{ bash; } < f'
+    "${_p}"'(bash) < f'
+    "${_p}"'bash /dev/stdin < f'
+    "${_p}"'bash /dev/fd/3 3<f'
+    "${_p}"'bash -c "$(cat "$PWD/f")"'
+    "${_p}"'exec <f; cat | bash'
+    "${_p}"'< f bash -c "$(cat)"'
+    "${_p}"'while read l; do ev''al "$l"; done < f'
+    "${_p}"'read l < f; ev''al "$l"'
+    "${_p}"'mapfile -t a < f; ev''al "${a[0]}"'
+  )
+done
+for c in "${_t56_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#495 日常): ${c//$'\n'/⏎}" "$EXIT" "$STDOUT"
+  done
+done
+for c in "${_t55_ok_t[@]}"; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_not_blocked "cwd=T (#495 日常): $c" "$EXIT" "$STDOUT"
+done
+# 長いパイプラインでも落ちない (前段を順に解くので再帰が深くならない)
+_t56_long="${_t54_pre}cat f$(printf ' | cat%.0s' $(seq 450)) | bash"
+STDOUT=$(_run_cwd "$_t56_long" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
+_assert_blocked "#495: 450 段のパイプライン" "$EXIT" "$STDOUT"
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

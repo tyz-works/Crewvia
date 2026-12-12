@@ -1660,9 +1660,30 @@ ec3d0f9 (§17.23) の誤爆 2 件を直した。**DENY を減らす側の変更�
 
 #### 17.26.3 範囲外・限界
 - `bash script.sh "$(cat f)"` のように書いたファイルの中身が引数になるだけの形は、bash が `-c` でも `<( )` でもないので見ない。`sh -c "echo $(cat f)"` は §17.25.4 のとおり過検出 (書いた側に破壊的 git があれば DENY)。
-- グループ・サブシェルに付けた入力 (`{ bash; } < f`・`(bash) < f`)・`bash /dev/stdin < f`・`bash /dev/fd/3 3<f`・`"$PWD/f"` は差し戻し 1 の範囲外 (別 issue)。`exec 0<f` はその後の同じコマンドの全部の segment に効くものとして見る (`exec 0<&-` で閉じた後も f とみなす = 過検出側。`exec 0<g` は g に、`exec 0<&3` は fd 3 の対応に置き換える)。
+- グループ・サブシェルに付けた入力 (`{ bash; } < f`・`(bash) < f`)・`bash /dev/stdin < f`・`bash /dev/fd/3 3<f`・`"$PWD/f"` は差し戻し 1 の範囲外 (別 issue)。**→ §17.27 (#495) で塞いだ** (グループ・`/dev/stdin`・`$PWD`・暗黙の stdin・read / mapfile)。`exec 0<f` はその後の同じコマンドの全部の segment に効くものとして見る (`exec 0<&-` で閉じた後も f とみなす = 過検出側。`exec 0<g` は g に、`exec 0<&3` は fd 3 の対応に置き換える)。
 - 置換・`<( )` の入れ子の中の入れ子 (`$(cat $(…))`) は一番外側だけ読む。
 - fd 番号が決まらない `<&$fd` (`exec {fd}<f` の fd 変数・変数で渡した番号) は「決まらない fd」= 書いたファイルのどれかが危険なら DENY (`<&-` は閉じるだけなので読まない)。暗黙の stdin を読むコマンドを経由する形 (`exec <f; cat | bash`・`bash -c "$(cat)"`)・read / mapfile のループは差し戻し 2 の範囲外 (別 issue)。
 - 環境変数で git に値を実行させる入口 (`GIT_PAGER` / `GIT_EDITOR` / `GIT_SEQUENCE_EDITOR` / `GIT_EXTERNAL_DIFF` / `GIT_SSH_COMMAND` / `GIT_ASKPASS` / `GIT_CONFIG_VALUE_*` / `--config-env`) は `_git_exec_values` の対象外 (#493 P2 の範囲外。P3 として別 issue)。
 
 **テスト**: `scripts/test_main_repo_git_guard.sh` の Test 55 (P2-1 の形と変種 (差し戻し 1 の命令の前の入力の指定・exec の fd 0、差し戻し 2 のパイプの前段の命令の前の入力の指定・exec の fd の複製を含む) を cwd W / W/scripts、P2-2 の形を T / T/scripts で DENY、日常の形を OK)。赤は ddb445d の lib に入れ替えて落ちること (cp 退避 → 戻して cmp)。総当たり (ddb445d と新 lib を importlib で並べ `decide()` に流した。置換の中の読み取りコマンド 10 種 × 消費側 5 種・リダイレクト 10 形 × 消費側 6 種・fd・xargs の入力 4 通り・T/Ts/W/Ws の difftool / config の値 10 種 × 12 形) の分類は PR 本文と task の Result。
+
+### 17.27 書いたファイルを実行する残りの形 (#495 PR-A。20261212-git-guard-issue-495 t001)
+
+#### 17.27.1 穴 (0af6c73 = main で OK だったもの。cwd W / W/scripts。f は同じコマンドの前段で書いたファイル)
+パイプの前段の入力がプロセス置換 (`< <(cat f) cat | bash`・`cat <(cat f) | bash`)・前段の `<& 3` (空白あり)・出力向きの書き方で複製した fd 0 (`exec 0>&3`)・複合命令のリダイレクト (`{ sh; } 0<f`・`(bash) < f`)・実行するファイルが stdin / fd (`bash /dev/stdin < f`・`bash /dev/fd/3 3<f`)・置換の中のパスが変数 (`"$PWD/f"`)・暗黙の stdin (`exec <f; cat | bash`・`< f bash -c "$(cat)"`)・読み込んだ変数 (`while read l; do eval "$l"; done < f`・`mapfile`)。
+
+#### 17.27.2 不変条件と実装 (DENY を足すだけ (差し戻し 1 で main 比・前の head 比とも DENY → OK 0 件を総当たりで確認)。判定の系統は増やしていない)
+1. **「segment の stdin は何か」を決めるのは `_string_exec_danger` の中の `stdin()` の 1 か所**。自分の入力の指定 (命令の前・後ろ・`< <(…)`)・パイプの前段 (`output()`)・囲む複合命令 (全段) のリダイレクト / パイプ・`exec` の fd 0 を、**どれかで置き換えずに全部合わせる** (差し戻し 1。最初の版は前から順に最初に見つかったもので置き換えたため、`cat f | bash < /dev/stdin` (/dev/stdin は前段そのもの) が OK になり、main が前段と自分の入力を合わせて見て DENY にしていた `cat f | bash < g` も OK に縮めた)。シェル・xargs・置換・read が同じ答えを見る。
+2. **構造は `_stdin_structure`**: tokens から、パイプの前段 (`feeds`) と、囲む複合命令 (`{ }` `( )` `while` `until` `for` `select` `if` `case`。`outer`) を作る。閉じの語のリダイレクトとパイプは中の全部の segment に効く。`)` の直後の区切りは語の無い segment なので落ちていた → `_Parsed.pop_seps`。`case` の型の `)` は `(` の枠でなければ閉じない (周りの loop の枠を早く閉じない)。閉じのリダイレクトの相対パスは複合命令の最初の segment の位置で解く。
+3. **出力 (`output()`)** はコマンドの種類を分けない: 入力のリダイレクト・ファイル引数・置換・stdin の素通しに書いたファイルがあれば、その中身が流れうる (fail-closed)。
+4. **実行する側**: シェルの stdin、`/dev/stdin`・`/dev/fd/N`・`/proc/self/fd/N` のファイル引数 (`_dev_fd` / `fd_texts`)、`bash -s` (差し戻し 1: -s は最初の operand より前のシェル自身のオプションにあるときだけ stdin から実行とみなす。`bash f -s` の -s は f への引数で、bash は f を実行する。ファイル引数の判定は -s があっても残す = `bash -s f` は main どおり DENY)、xargs のシェル、置換 (`derived()`: 名指し + stdin を読む形 + fd を読む形)、`read` / `mapfile` / `readarray` / 代入 / `for` で中身を持った変数の参照 (`tainted`。eval・`-c`・命令の位置・here-string)。
+5. **fd の複製**は `<&` と `>&` を同じに読む (dup2 は向きを見ない。`_redirect_inputs` は `<& 3`・`0>&3` も読む)。
+6. **置換の中のパス**: `$PWD` は cwd で解く。ほかの変数が残れば書いたファイルの全部を中身とする (決まらない fd と同じ)。入力のリダイレクトのパスも同じ。
+7. **長いパイプライン**は前段を先頭から順に解いて覚える (再帰を深くしない。最初の版は 1500 段で `RecursionError`)。
+
+#### 17.27.3 範囲外・限界
+- 過検出 (fail-closed 側。書いた側に破壊的 git があるときだけ): 自分の入力の指定が前段・複合命令・exec の fd 0 を実際には置き換える形 (`cat f | bash < g`・`< /dev/null`・`0<&-`・`exec <f; bash < g`。main も前段と自分の入力を合わせて見ていたので、前段の分は main でも DENY)・`cat f | read l; eval "$l"` (read はパイプのサブシェル)・`exec <f; echo hi | bash` (前段が stdin を読むかは分けない)・`bash -c "echo $l"` (中身が引数になるだけ)・`exec <f; bash -c "$(date)"`・置換の中に `$PWD` 以外の変数がある形 (`$(cat "$X")`)・`exec 0<&-` で閉じた後。
+- 追わないもの: 外の stdin を `-c` の文字列の中のシェルが読む形 (`bash -c bash < f`)・関数呼び出しに付けた入力 (`g() { bash; }; g < f`)・別のファイルへ写してから実行 (`cat f > g; bash g`・`cp`)・`mapfile -C` の callback・`coproc`。
+- 時間: パイプラインの段数の 2 乗。400 段で約 1 秒、1500 段で約 10 秒。
+
+**テスト**: `scripts/test_main_repo_git_guard.sh` の Test 56 (穴の形と変種・差し戻し 1 の自分の入力の指定 × 前段 / 複合命令 / exec と -s の位置の形を W / W/scripts で DENY、日常の形と中身が無害な f を OK、450 段)。赤は 0af6c73 の lib に入れ替えて落ちること (cp 退避 → 戻して cmp。落ちるのは #495 の項目だけ)。総当たり 1 巡目 (8248 件) は main=DENY → 新=OK を 0 件と書いたが誤りだった: 軸に「自分の入力の指定 + パイプの前段」と「ファイルより後ろの -s」が無く、レビューの 2272 件で 84 件の退行 (`cat f | bash < /dev/stdin`・`bash f -s` 等) が出た。差し戻し 1 の後の総当たり (0af6c73・前の head 73e845e・新 lib を importlib で並べた 20528 件: 中身 4 (危険 2 / 安全 2) × cwd W / W/scripts × [stdin の由来 18 (前段・命令の前後・exec の fd 0 と複製の両向き・グループ・サブシェル・while・プロセス置換・前段の /dev/stdin) × 自分の入力の指定 8 (無し・g・/dev/null・/dev/stdin・/dev/fd/0・/proc/self/fd/0・`<&0`・`0<&-`) × 消費側 15 (シェル・-s・xargs・/dev/stdin・source・-c / eval の `$(cat)`・read / mapfile・実行しない cat / head / grep)] + [ファイル引数の形 406 (bash / sh × オプション 13 (-s・-xs・-O 値・-o 値・-- 等) × -s の位置 (ファイルの前 / 後 / 引数の後) × 入力の指定)]): main=DENY → 新=OK は 0 件、73e845e=DENY → 新=OK も 0 件。main=OK → 新=DENY は 4792 件で全部中身が危険な f、うち 2912 件は f を実行する消費側、1880 件は自分の入力の指定が置き換える形 (`< g`・`< /dev/null`・`0<&-`。上の過検出)。中身が無害な f と実行しない消費側 (cat / head / grep) の新 DENY は 0 件。

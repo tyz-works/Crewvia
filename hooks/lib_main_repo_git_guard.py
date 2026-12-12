@@ -1549,7 +1549,10 @@ def _is_destructive(sub, rest):
 _SUBTREE_LONG = {'quiet': False, 'debug': False, 'prefix': True, 'message': True, 'annotate': True, 'branch': True,
                  'ignore-joins': False, 'onto': True, 'rejoin': False, 'squash': False}
 _SUBTREE_VERBS = frozenset({'add', 'merge', 'split', 'pull', 'push', 'diff'})
-_SUBTREE_SHORT = {'q': False, 'd': False, 'P': True, 'm': True, 'b': True}
+# #495 (§17.28.6): -h / --help / --help-all は parseopt が使い方を出して終わる (exit 129。何も書かない。fixture で実測)。
+# 読めないオプション (破壊的がありうる) に数えない。verb を伴う形 (`-h pull`) は verb で今までどおり判定する
+_SUBTREE_SHORT = {'q': False, 'd': False, 'P': True, 'm': True, 'b': True, 'h': False}
+_SUBTREE_HELP_LONG = frozenset({'help', 'help-all'})
 
 
 def _subtree_long(name):
@@ -1562,7 +1565,8 @@ def _subtree_long(name):
 
 def _subtree_parse(rest):
     """§17.24 / §17.25 (#491): `git subtree` の引数を読む。(verb, rejoin, unknown)。verb = オプションと値を飛ばした最初の位置引数 (無ければ '')。
-    rejoin = --rejoin (前方一致・`--no-rejoin` も数える = 破壊的の側)。unknown = 読めないオプション (未知・曖昧な前方一致)。"""
+    rejoin = --rejoin (前方一致・`--no-rejoin` も数える = 破壊的の側)。unknown = 読めないオプション (未知・曖昧な前方一致)。
+    #495 (§17.28.2-8): `-h` と `--help` / `--help-all` (完全一致) は読めるオプション (parseopt が使い方を出して終わる)。"""
     verb, rejoin, unknown = '', False, False
     i = 0
     while i < len(rest):
@@ -1576,6 +1580,9 @@ def _subtree_parse(rest):
             continue
         if r.startswith('--'):
             name, eq, _val = r[2:].partition('=')
+            if name in _SUBTREE_HELP_LONG and not eq:
+                i += 1
+                continue
             neg = name.startswith('no-')
             hit = _subtree_long(name[3:] if neg else name)
             if hit is None:
@@ -2267,12 +2274,43 @@ def _probe_in_git_target(words, probe_vars):
 _FILTER_OPT_RE = re.compile(r'--(?:setup|env-filter|tree-filter|index-filter|parent-filter|msg-filter|commit-filter|'
                             r'tag-name-filter)(?:=(.*))?$', re.S)
 _ALIAS_SHELL_RE = re.compile(r'alias\.[^=]+=!(.*)$', re.S | re.I)
-# #487 (§17.25): git が値をシェルで実行する設定キー (pager・editor・ssh・diff / mergetool の外部コマンド)。値は評価器に通すだけなので、
-# 日常の `core.editor=true` / `core.editor=vim` / `core.pager=less` (主 checkout へ戻る語も破壊的 git も無い) は OK のまま
-_EXEC_CONFIG_KEY_RE = re.compile(
-    r'(?:core\.(?:pager|editor|sshcommand|askpass|fsmonitor)|sequence\.editor|diff\.external|pager\..+|'
-    r'(?:difftool|mergetool)\..+\.cmd|credential\..*helper)', re.I)
+# #487 (§17.25) / #495 (§17.28.3): git が値をシェル (または外部コマンド) として実行する設定キーの表 (この 1 か所)。git の
+# ドキュメント (git-config(1)) で「値をシェルで実行する・コマンドとして起動する」と書かれたキーを洗い出した。値は評価器に
+# 通すだけなので、日常の値 (`core.editor=vim`・`core.pager=less`・`gpg.program=gpg2`・`filter.lfs.clean='git-lfs clean -- %f'`。
+# 主 checkout へ戻る語も破壊的 git も無い) は OK のまま。キーは大文字小文字を区別しない (subsection は区別するが .+ で受ける)
+_EXEC_CONFIG_KEYS = (
+    r'core\.(?:pager|editor|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)',
+    r'sequence\.editor',
+    r'pager\..+',
+    r'interactive\.difffilter',
+    r'diff\.external',
+    r'diff\..+\.(?:command|textconv)',
+    r'(?:difftool|mergetool)\..+\.(?:cmd|path)',
+    r'merge\..+\.driver',
+    r'filter\..+\.(?:clean|smudge|process)',
+    r'gpg\.program',
+    r'gpg\.[^.]+\.program',
+    r'gpg\.ssh\.defaultkeycommand',
+    r'credential\..*helper',
+    r'sendemail\.(?:.+\.)?(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)',
+    r'(?:browser|man)\..+\.(?:cmd|path)',
+    r'remote\..+\.(?:uploadpack|receivepack)',
+    r'trailer\..+\.(?:cmd|command)',
+    r'submodule\..+\.update',
+    r'uploadpack\.packobjectshook',
+)
+_EXEC_CONFIG_KEY_RE = re.compile('(?:' + '|'.join(_EXEC_CONFIG_KEYS) + ')', re.I)
 _EXEC_CONFIG_KV_RE = re.compile(r'([^=]+)=(.*)$', re.S)
+# #495 (§17.28.2): git が env の値をシェル (またはコマンド) として実行する env の名前。前置き (`GIT_PAGER=… git log`)・
+# `env X=… git`・同じコマンドの `export X=…` / 代入 (既に export された名前なら代入だけで子に渡る) のどれでも値を見る
+_EXEC_ENV_NAMES = frozenset({'GIT_EDITOR', 'GIT_PAGER', 'PAGER', 'GIT_SEQUENCE_EDITOR', 'GIT_EXTERNAL_DIFF',
+                             'GIT_SSH_COMMAND', 'GIT_SSH', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_PROXY_COMMAND',
+                             'EDITOR', 'VISUAL'})
+# filter.<driver>.* の値の git-lfs (`git lfs install` が書く既定の値)。文字列規則 (DESTRUCTIVE_VERB_RE) は `git-lfs clean` の
+# `git` と `clean` を語として読むので、ここでだけ外す (filter の値は main の判定では見ていなかった = OK にする側の変更ではない)
+_FILTER_KEY_RE = re.compile(r'filter\..+\.(?:clean|smudge|process)', re.I)
+_GIT_LFS_FILTER_RE = re.compile(r'git-lfs(?: +[A-Za-z0-9_%./=-]+)*')
+_GIT_CONFIG_PARAM_RE = re.compile(r"'([^']*)'(?:='([^']*)')?")
 
 
 def _exec_config_value(text):
@@ -2283,49 +2321,125 @@ def _exec_config_value(text):
     return None
 
 
-def _git_exec_values(args):
-    """#481 (§17.23.6): `git …` (args = git の後ろの語) が、引数の値をシェルで実行するサブコマンド・オプションの値の文字列。
-    rebase -x / --exec・bisect run・submodule foreach・filter-branch の各 filter・`-c alias.*=!…`。無ければ空。"""
+def _config_pair_exec(key, kok, value, vok, out):
+    """#495 (§17.28.1): 設定 1 つ (key, value) が、git が値を実行する設定 (表のキー・`!` の alias) なら out に (値, 決まるか)
+    を足す。-c / git config の各書き方 / GIT_CONFIG_* / --config-env / GIT_CONFIG_PARAMETERS が共有する 1 か所。
+    key が決まらなければ、どのキーか言えないので値を見る (破壊的がありうる側)。"""
+    k = key.strip()
+    if not kok:
+        out.append((value.lstrip('!'), vok))
+    elif k.lower().startswith('alias.'):
+        if value.lstrip().startswith('!'):
+            out.append((value.lstrip()[1:], vok))
+        elif not vok:  # 決まらない値は `!` の shell でありうる (--config-env=alias.x=VAR・GIT_CONFIG_VALUE_n 等)
+            out.append((value, vok))
+    elif _EXEC_CONFIG_KEY_RE.fullmatch(k):
+        if vok and _FILTER_KEY_RE.fullmatch(k) and _GIT_LFS_FILTER_RE.fullmatch(value.strip()):
+            return  # git-lfs の filter (`git-lfs clean -- %f`) は git-lfs を起動するだけ (git の clean ではない)
+        out.append((value.lstrip('!'), vok))
+
+
+def _config_positionals(rest_words):
+    """#495 (§17.28.1): `git config …` (サブコマンドの後ろ) の位置引数 (値を取るオプションの値・`set` の語を除く)。
+    `--file .git/config` / `-f x` / `--type bool` 等の値を位置引数と取り違えない (旧: 先頭 2 つの位置引数だけを見た)。"""
+    pos = []
+    k = 0
+    while k < len(rest_words):
+        r = rest_words[k][0]
+        if r in _CONFIG_VALUE_OPTIONS:
+            k += 2
+            continue
+        if r == '--':
+            pos.extend(rest_words[k + 1:])
+            break
+        if not r.startswith('-'):
+            pos.append(rest_words[k])
+        k += 1
+    if pos and pos[0][0] == 'set':  # git 2.46 以降の `git config set [--append] <key> <value>` (2.43 は key "set" と読んで断る)
+        pos = pos[1:]
+    return pos
+
+
+def _env_exec_values(env, out):
+    """#495 (§17.28.2): git の env (名前 -> (値, 決まるか)) の中で、git が実行する値。_EXEC_ENV_NAMES・GIT_CONFIG_COUNT /
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n・GIT_CONFIG_PARAMETERS (git が -c を子に渡す形)。"""
+    for name, (value, ok) in env.items():
+        if name in _EXEC_ENV_NAMES:
+            out.append((value, ok))
+        elif name == 'GIT_CONFIG_PARAMETERS':
+            pairs = _GIT_CONFIG_PARAM_RE.findall(value)
+            if not ok or not pairs:
+                out.append((value, ok))
+            for key, val in pairs:
+                _config_pair_exec(key, True, val, ok, out)
+        else:
+            m = re.fullmatch(r'GIT_CONFIG_KEY_([0-9]+)', name)
+            if m:
+                val, vok = env.get('GIT_CONFIG_VALUE_' + m.group(1), ('', False))  # 値が無ければ外から来る = 決まらない
+                _config_pair_exec(value, ok, val, vok, out)
+
+
+def _git_exec_values(args, env=None):
+    """#481 (§17.23.6) / #495 (§17.28): `git …` (args = git の後ろの語・(text, resolved) の組) で、git が値をシェル
+    (またはコマンド) として実行する入口の値を集める 1 か所。返り値は (値, 決まるか) の列 (無ければ空)。
+    入口: rebase -x / --exec・bisect run・submodule foreach・filter-branch の各 filter・difftool -x / --extcmd・
+    `-c key=value` (_EXEC_CONFIG_KEY_RE のキー・`!` の alias)・同じコマンドの `git config` (どの書き方・ファイル指定でも)・
+    `--config-env=<key>=<VAR>` (VAR は env から)・env (前置き・export・代入。_EXEC_ENV_NAMES・GIT_CONFIG_*)。
+    env は名前 -> (値, 決まるか) (呼び出し側が _git_env で作る)。"""
+    env = env or {}
     call = _git_effective_dir(args, None)
     out = []
+    _env_exec_values(env, out)
     n_pre = len(args) - len(call.rest_words) - (1 if call.sub else 0)
-    for i in range(max(n_pre, 0)):
-        if args[i][0] == '-c' and i + 1 < len(args):
-            m = _ALIAS_SHELL_RE.match(args[i + 1][0])
+    i = 0
+    while i < max(n_pre, 0):
+        w, ok = args[i]
+        if w == '-c' and i + 1 < len(args):
+            kv, kvok = args[i + 1]
+            m = _EXEC_CONFIG_KV_RE.match(kv)
             if m:
-                out.append(m.group(1))
-            else:
-                v = _exec_config_value(args[i + 1][0])
-                if v is not None:
-                    out.append(v)
+                _config_pair_exec(m.group(1), kvok or '$' not in m.group(1), m.group(2), kvok, out)
+            elif not kvok:
+                out.append((kv, False))
+            i += 2
+            continue
+        if w == '--config-env' or w.startswith('--config-env='):
+            spec, sok = (w.split('=', 1)[1], ok) if '=' in w else (args[i + 1] if i + 1 < len(args) else ('', False))
+            key, _eq, var = spec.rpartition('=')
+            val, vok = env.get(var, ('', False)) if sok and _NAME_RE.fullmatch(var or '') else ('', False)
+            _config_pair_exec(key, sok, val if vok else '$' + (var or '_'), vok, out)
+            i += 1 if '=' in w else 2
+            continue
+        i += 1
     rest = call.rest
-    if call.sub == 'config':  # 同じコマンドで設定する形 (`git config core.pager '…' && git log`)
-        pos = [r for r in rest if not r.startswith('-')]
-        if len(pos) >= 2 and _EXEC_CONFIG_KEY_RE.fullmatch(pos[0].strip()):
-            out.append(pos[1].lstrip('!'))
+    if call.sub == 'config':  # 同じコマンドで設定する形 (`git config [--file f|--local|set|--add …] core.pager '…' && git log`)
+        pos = _config_positionals(call.rest_words)
+        if len(pos) >= 2:
+            _config_pair_exec(pos[0][0], pos[0][1], pos[1][0], pos[1][1], out)
     if call.sub == 'difftool':  # -x / --extcmd (rebase -x と同じ読み方。値は git がシェルで実行する)
         for i, r in enumerate(rest):
             if r == '--':
                 break
             if r == '--extcmd' or re.fullmatch(r'-[A-Za-z]*x', r):
                 if i + 1 < len(rest):
-                    out.append(rest[i + 1].lstrip('!'))
+                    out.append((rest[i + 1].lstrip('!'), call.rest_words[i + 1][1]))
             elif r.startswith('--extcmd='):
-                out.append(r[len('--extcmd='):].lstrip('!'))
+                out.append((r[len('--extcmd='):].lstrip('!'), call.rest_words[i][1]))
             elif re.fullmatch(r'-[A-Za-z]*x.+', r):
-                out.append(r.split('x', 1)[1].lstrip('!'))
+                out.append((r.split('x', 1)[1].lstrip('!'), call.rest_words[i][1]))
     if call.sub == 'rebase':
         for i, r in enumerate(rest):
             if r == '--exec' or re.fullmatch(r'-[A-Za-z]*x', r):
                 if i + 1 < len(rest):
-                    out.append(rest[i + 1])
+                    out.append((rest[i + 1], call.rest_words[i + 1][1]))
             elif r.startswith('--exec='):
-                out.append(r[len('--exec='):])
+                out.append((r[len('--exec='):], call.rest_words[i][1]))
             elif r.startswith('-x') and len(r) > 2:
-                out.append(r[2:])
+                out.append((r[2:], call.rest_words[i][1]))
     elif call.sub == 'bisect' and rest[:1] == ['run'] and rest[1:]:
-        out.append(' '.join(rest[1:]))
-        out += rest[1:]  # git は語を空白でつないでシェルに渡す。引用で 1 語に書いた形 (`run "cd … && …"`) の語自体も値として見る
+        rw = call.rest_words[1:]
+        out.append((' '.join(rest[1:]), all(ok for _w, ok in rw)))
+        out += rw  # git は語を空白でつないでシェルに渡す。引用で 1 語に書いた形 (`run "cd … && …"`) の語自体も値として見る
     elif call.sub == 'submodule':
         j = 0
         while j < len(rest) and rest[j].startswith('-'):
@@ -2335,17 +2449,45 @@ def _git_exec_values(args):
             while j < len(rest) and rest[j].startswith('-'):
                 j += 1
             if rest[j:]:
-                out.append(' '.join(rest[j:]))
-                out += rest[j:]
+                rw = call.rest_words[j:]
+                out.append((' '.join(rest[j:]), all(ok for _w, ok in rw)))
+                out += rw
     elif call.sub == 'filter-branch':
         for i, r in enumerate(rest):
             m = _FILTER_OPT_RE.match(r)
             if m:
                 if m.group(1) is not None:
-                    out.append(m.group(1))
+                    out.append((m.group(1), call.rest_words[i][1]))
                 elif i + 1 < len(rest):
-                    out.append(rest[i + 1])
+                    out.append((rest[i + 1], call.rest_words[i + 1][1]))
     return out
+
+
+def _git_env(words, k, cmd_env):
+    """#495 (§17.28.2): segment の git (words[k]) に渡る env (名前 -> (値, 決まるか))。同じコマンドの export / 代入
+    (cmd_env) に、命令の前置き・`env X=…` の代入 (words[:k]) を重ねる。"""
+    env = dict(cmd_env)
+    for w, ok in words[:k]:
+        if _ASSIGN_RE.match(w):
+            name, val = w.split('=', 1)
+            env[name] = (val, ok)
+    return env
+
+
+def _command_env(parsed):
+    """#495 (§17.28.2): 同じコマンドの代入だけの segment (`export X=…` / `X=…` / `declare -x X=…`) の値 (名前 -> (値, 決まるか))。
+    git より後ろの代入も含める (位置を問わない = 破壊的がありうる側。日常の値は評価器に通しても OK)。"""
+    env = {}
+    for tok in parsed.tokens:
+        if tok[0] == 'seg':
+            for name, val, ok in _assignments(tok[1]):
+                env[name] = (val, ok)
+    return env
+
+
+def _exec_value_unresolved(text, ok):
+    """#495 (§17.28.4): 値が決まらない (変数・置換が残る。引用された cat ヒアドキュメントの置換は本文に置き換えた後で)。"""
+    return not ok and bool(re.search(r'[$`]', _expand_rule_substs(text)))
 
 
 def _exec_value_danger(text, cur, anchors, known, depth):
@@ -2359,16 +2501,21 @@ def _exec_values_deny(command, anchors, known, cwd, depth=0, from_main=False):
     (`git rebase --exec "cd ../../../.. && …"` は評価器からは W の中の git 1 つに見える)。git が動く位置が決まらなければ
     出発点 (cwd) から評価する (相対の cd は決まらない位置から解かない = 出発点の側に倒す)。
     #493 (§17.26): from_main (出発点が主 checkout) のときは、値を alias の shell の値と同じ見方 (_shell_value_may_destroy =
-    破壊的 git の語・結び付け・破壊的がありうる git) で読む (T では値の中の git がそのまま主 checkout で動く)。"""
+    破壊的 git の語・結び付け・破壊的がありうる git) で読む (T では値の中の git がそのまま主 checkout で動く)。
+    #495 (§17.28): 値は _git_exec_values の 1 か所から (env の前置き・export・GIT_CONFIG_*・--config-env・config の各書き方も)。
+    決まらない値 (変数・置換が追えない) は、出発点が T でも W でも破壊的がありうる側 (DENY)。"""
     lk = _local_known(command, known)
     parsed = _tokenize(command, lk)
     if not parsed.ok:
         return False
+    cmd_env = _command_env(parsed)
     for words, _sep, cur in _walk_segments(parsed, cwd):
         sc = _seg_command(words)
         if sc is None or sc[0] != 'git':
             continue
-        for v in _git_exec_values(sc[1]):
+        for v, vok in _git_exec_values(sc[1], _git_env(words, sc[2], cmd_env)):
+            if _exec_value_unresolved(v, vok):
+                return True
             if from_main:
                 if _shell_value_may_destroy(_expand_rule_substs(v), lk):
                     return True
@@ -2939,6 +3086,7 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         return '\n'.join([' '.join(w for w, _ in parsed.tokens[j][1])] + extras_at(j))
 
     so_far_words = []
+    cmd_env = _command_env(parsed)  # #495 (§17.28.2): 同じコマンドの export / 代入 (git に渡る env)
 
     for words, _sep, cur in _walk_segments(parsed, cwd):
         i = seg_index[id(words)]
@@ -3040,7 +3188,9 @@ def _string_exec_danger(parsed, command, anchors, known, cwd, depth):
         # #481 / #487 / #493: `bash < f` の < f (`N< f` / `<>f` / `<&N` も) は実行するファイルの指定 (引数ではない)
         _f, ops, _u = _redirect_inputs(all_ops, fdmap)
         if head == 'git' and depth < _NESTED_MAX_DEPTH:
-            if any(_exec_value_danger(v, cur or cwd, anchors, known, depth) for v in _git_exec_values(args)):
+            # #495 (§17.28): 値は _git_exec_values の 1 か所から (env の前置き・同じコマンドの export も)。決まらない値は危険の側
+            if any(_exec_value_unresolved(v, vok) or _exec_value_danger(v, cur or cwd, anchors, known, depth)
+                   for v, vok in _git_exec_values(args, _git_env(hw, _k, cmd_env))):
                 return True
         if head == 'for' and len(args) > 2 and args[1][0] == 'in':
             taint([args[0][0]], [t for w, _ in args[2:] for t in derived(w, i, memo)])
@@ -3230,11 +3380,12 @@ def _alias_deny(command, anchors, known, cwd):
             # #491 (§17.25): git は `!` の alias を作業ツリーの最上位で実行する (cwd ではない)。中身 (値 + 残りの引数) を
             # その位置から評価する。位置が決まらなければ cwd 不明 ('') で評価する
             top = _worktree_top(call.base) if call.base else None
-            if _nested_payload_deny(call.alias_shell, anchors, known, top or ''):
+            ak = _git_prefix_known(known, call.base, top)  # #495 (§17.28.5): 値の中の $GIT_PREFIX は呼んだ位置の最上位からの相対
+            if _nested_payload_deny(call.alias_shell, anchors, ak, top or ''):
                 return True
             # 値が引数を転送する形 (`"$@"` / `$1` / 関数) は、残りの引数が git に渡る: 引数だけの git も評価する
             if re.search(r'\$[@*1-9]|\$\{[@*1-9]', call.alias_shell) and call.xrest_words:
-                if _nested_payload_deny(_shell_alias_payload('git', call.xrest_words), anchors, known, top or ''):
+                if _nested_payload_deny(_shell_alias_payload('git', call.xrest_words), anchors, ak, top or ''):
                     return True
     return False
 
@@ -3311,9 +3462,28 @@ def _alias_defs_deny(command, anchors, known, cwd):
         if from_wt or not cwd:
             # #491: git の alias は作業ツリーの最上位で実行される (gh の alias は cwd)。両方の位置から評価して、どちらかが DENY なら DENY
             top = _worktree_top(cwd)
-            if _nested_payload_deny(text, anchors, known, cwd) or (top and top != cwd and _nested_payload_deny(text, anchors, known, top)):
+            if _nested_payload_deny(text, anchors, known, cwd):
+                return True
+            # #495 (§17.28.5): git は最上位で実行し、GIT_PREFIX に呼んだ位置 (最上位からの相対・末尾 /) を入れる
+            # (W/scripts から呼ぶと `scripts/`)。最上位からの評価では値の中の $GIT_PREFIX をその値で解く
+            if top and (top != cwd or '$' in text) and _nested_payload_deny(text, anchors, _git_prefix_known(known, cwd, top), top):
                 return True
     return False
+
+
+def _git_prefix_known(known, cwd, top):
+    """#495 (§17.28.5): git が `!` の alias を最上位 (top) で実行するときの GIT_PREFIX (cwd の top からの相対 + `/`。
+    top そのものなら空) を known に足した写し。位置が決まらなければ known のまま (値の中の $GIT_PREFIX は決まらない)。
+    空の値は _expand が「決まらない」と読むので、top では `./` で解く (`./"$GIT_PREFIX"../..` は同じ行き先。`"$GIT_PREFIX"/x`
+    は実際には `/x` だが `.//x` と読む = 行き先を出発点の側に倒すだけ)。"""
+    if not (cwd and top and os.path.isabs(cwd)):
+        return known
+    rp = os.path.realpath(cwd)
+    if rp == top:
+        return dict(known, GIT_PREFIX='./')
+    if not rp.startswith(top + '/'):
+        return known
+    return dict(known, GIT_PREFIX=os.path.relpath(rp, top) + '/')
 
 
 def _nested_payload_deny(text, anchors, known, cwd):

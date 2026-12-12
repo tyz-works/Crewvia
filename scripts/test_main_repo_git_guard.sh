@@ -2377,6 +2377,164 @@ _t56_long="${_t54_pre}cat f$(printf ' | cat%.0s' $(seq 450)) | bash"
 STDOUT=$(_run_cwd "$_t56_long" "$_CWD_WT" "${_target_env[@]}"); EXIT=$?
 _assert_blocked "#495: 450 段のパイプライン" "$EXIT" "$STDOUT"
 
+echo "--- Test 57 (#495 PR-B / §17.28): git が値を実行する入口 (config の各書き方・env の前置き / export・GIT_CONFIG_*・--config-env・キーの表・alias の \$GIT_PREFIX)・subtree -h ---"
+_t57_co='git checkout -b y'
+_t57_up='cd ../../../.. && git checkout -b y'
+# 1〜3 (cwd=T / T/scripts): 値の中の git がそのまま主 checkout で動く
+_t57_deny_t=(
+  # 1. config の書き方の違い (git 2.46 以降の set・--file / -f・--local / --worktree / --global・--add / --replace-all・--type)
+  "git config set core.pager '$_t57_co' && git log"
+  "git config set --append core.pager '$_t57_co' && git log"
+  "git config --file .git/config core.pager '$_t57_co' && git log"
+  "git config --file=.git/config core.pager '$_t57_co' && git log"
+  "git config -f .git/config core.editor '$_t57_co' && git log"
+  "git config --local core.pager '$_t57_co' && git log"
+  "git config --worktree core.pager '$_t57_co' && git log"
+  "git config --global core.pager '$_t57_co' && git log"
+  "git config --add core.pager '$_t57_co' && git log"
+  "git config --replace-all core.pager '$_t57_co' && git log"
+  "git config --type=string core.pager '$_t57_co' && git log"
+  # 2. env の前置き・env 経由・export / 代入・GIT_CONFIG_*・--config-env
+  "GIT_PAGER='$_t57_co' git log"
+  "GIT_EXTERNAL_DIFF='$_t57_co' git diff"
+  "GIT_SSH_COMMAND='$_t57_co' git fetch"
+  "PAGER='$_t57_co' git log"
+  "GIT_ASKPASS='$_t57_co' git fetch"
+  "env GIT_PAGER='$_t57_co' git log"
+  "export GIT_PAGER='$_t57_co'; git log"
+  "GIT_PAGER='$_t57_co'; git log"
+  "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='$_t57_co' git log"
+  "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='$_t57_co'; git log"
+  "GIT_CONFIG_PARAMETERS=\"'core.pager'='$_t57_co'\" git log"
+  "P='$_t57_co' git --config-env=core.pager=P log"
+  "export P='$_t57_co'; git --config-env=core.pager=P log"
+  'git --config-env=core.pager=UNKNOWN_VAR log'
+  'GIT_PAGER="$UNK" git log'
+  # 3. 表に足したキー
+  "git config interactive.diffFilter '$_t57_co' && git add -p"
+  "git config set gpg.program '$_t57_co' && git log"
+  "git config --file .git/config filter.x.clean '$_t57_co' && git add ."
+  "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.x.textconv GIT_CONFIG_VALUE_0='$_t57_co' git log"
+)
+for c in "${_t57_deny_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B): $c" "$EXIT" "$STDOUT"
+  done
+done
+# 1〜4 (cwd=W / W/scripts): 値が主 checkout へ戻って git を動かす
+_t57_deny_wt=(
+  "git config set core.pager '$_t57_up' && git log"
+  "git config --file .git/config core.pager '$_t57_up' && git log"
+  "git config -f .git/config core.editor '$_t57_up' && git log"
+  "git config --local core.pager '$_t57_up' && git log"
+  "git config --worktree core.pager '$_t57_up' && git log"
+  "git config --add core.pager '$_t57_up' && git log"
+  "git config --replace-all core.pager '$_t57_up' && git log"
+  "GIT_EDITOR='$_t57_up' git commit"
+  "GIT_PAGER='$_t57_up' git log"
+  "GIT_SEQUENCE_EDITOR='$_t57_up' git rebase -i HEAD~1"
+  "GIT_EXTERNAL_DIFF='$_t57_up' git diff"
+  "GIT_SSH_COMMAND='$_t57_up' git fetch"
+  "EDITOR='$_t57_up' git commit"
+  "VISUAL='$_t57_up' git commit"
+  "env GIT_PAGER='$_t57_up' git log"
+  "export GIT_PAGER='$_t57_up'; git log"
+  "export GIT_PAGER='$_t57_up' && git log"
+  "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='$_t57_up' git log"
+  "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='!$_t57_up' git zz"
+  "GIT_CONFIG_PARAMETERS=\"'core.pager'='$_t57_up'\" git log"
+  "P='$_t57_up' git --config-env=core.pager=P log"
+  "P='$_t57_up' git --config-env core.pager=P log"
+  "export P='$_t57_up'; git --config-env=core.pager=P log"
+  'git --config-env=core.pager=UNKNOWN_VAR log'
+  'GIT_PAGER="$UNK" git log'
+  'git -c core.pager="$UNK" log'
+  "git -c interactive.diffFilter='$_t57_up' add -p"
+  "git -c gpg.program='$_t57_up' commit -S"
+  "git -c gpg.ssh.program='$_t57_up' commit -S"
+  "git -c filter.x.clean='$_t57_up' add ."
+  "git -c filter.x.smudge='$_t57_up' checkout -- a"
+  "git -c filter.x.process='$_t57_up' add ."
+  "git -c diff.x.textconv='$_t57_up' log -p"
+  "git -c diff.x.command='$_t57_up' diff"
+  "git -c merge.x.driver='$_t57_up' merge y"
+  "git -c core.fsmonitor='$_t57_up' status"
+  # 4. alias の値の $GIT_PREFIX (git は最上位で実行し、GIT_PREFIX に呼んだ位置を入れる。W/scripts からは scripts/)
+  "git -c alias.zz='!cd \"\$GIT_PREFIX\"../../../.. && $_t57_co' zz"
+  "git -c alias.zz='!cd ./\"\$GIT_PREFIX\"../../../.. && $_t57_co' zz"
+  "git -c alias.zz='!cd \${GIT_PREFIX}../../../.. && $_t57_co' zz"
+  "git config alias.zz '!cd \"\$GIT_PREFIX\"../../../.. && $_t57_co'"
+)
+for c in "${_t57_deny_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B): $c" "$EXIT" "$STDOUT"
+  done
+done
+# W/scripts からだけ主 checkout に届く形 (GIT_PREFIX=scripts/ の分だけ深い)
+for c in "git -c alias.zz='!cd \"\$GIT_PREFIX\"/../../../../.. && $_t57_co' zz" \
+         "git -c alias.zz='!cd \"\$GIT_PREFIX\"../../../../.. && $_t57_co' zz"; do
+  STDOUT=$(_run_cwd "$c" "$_CWD_WT/scripts" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=W/scripts (#495 PR-B GIT_PREFIX): $c" "$EXIT" "$STDOUT"
+done
+# 日常の形は OK のまま (T / T/scripts)
+_t57_ok_t=(
+  'GIT_PAGER=cat git log'
+  'GIT_PAGER= git log'
+  'PAGER=less git log'
+  "GIT_SSH_COMMAND='ssh -i ~/.ssh/k' git fetch"
+  'git config set core.pager less'
+  'git config --global core.editor "code --wait"'
+  "git config filter.lfs.clean 'git-lfs clean -- %f'"
+  "git config filter.lfs.smudge 'git-lfs smudge -- %f'"
+  "git config filter.lfs.process 'git-lfs filter-process'"
+  'git config --file .git/config core.pager less'
+  'git config --add core.pager less'
+  'git config credential.helper store'
+  'git -c core.pager=cat log'
+  'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less git log'
+  'P=less git --config-env=core.pager=P log'
+  'export GIT_PAGER=cat; git log'
+  'git subtree -h'
+  'git subtree --help'
+  'git subtree -q -h'
+)
+for c in "${_t57_ok_t[@]}"; do
+  for d in "$FAKE_TARGET" "$FAKE_TARGET/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B 日常): $c" "$EXIT" "$STDOUT"
+  done
+done
+# subtree の動詞を伴う形は今までどおり DENY (T)
+for c in 'git subtree -h pull' 'git subtree -h add -P x y' 'git subtree -h merge' 'git subtree --hel' 'git subtree -hx' 'git subtree --help=x'; do
+  STDOUT=$(_run_cwd "$c" "$FAKE_TARGET" "${_target_env[@]}"); EXIT=$?
+  _assert_blocked "cwd=T (#495 PR-B subtree): $c" "$EXIT" "$STDOUT"
+done
+# 日常の形は OK のまま (W / W/scripts)
+_t57_ok_wt=(
+  'GIT_EDITOR=true git commit'
+  'GIT_PAGER=cat git log'
+  'GIT_PAGER= git log'
+  'EDITOR=vim git commit'
+  "GIT_SSH_COMMAND='ssh -i ~/.ssh/k' git fetch"
+  'git config set core.pager less'
+  'git config --global core.editor "code --wait"'
+  'git -c gpg.program=gpg2 commit -S'
+  "git config filter.lfs.clean 'git-lfs clean -- %f'"
+  'git -c core.pager=cat log'
+  'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x git commit'
+  'export GIT_EDITOR=true; git commit -m x'
+  "git -c alias.t='!cd \"\$GIT_PREFIX\" && make test' t"
+  'git subtree -h'
+)
+for c in "${_t57_ok_wt[@]}"; do
+  for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+    STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+    _assert_not_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B 日常): $c" "$EXIT" "$STDOUT"
+  done
+done
+
 if [ "$(_t40_head_now)" = "$_T40_HEAD_BEFORE" ] && [ -d "$FAKE_TARGET/.git" ] && [ ! -e "$_T41_GD" ] && [ ! -e "$_T44_S" ] \
     && [ ! -e "$_CWD_WT/scripts/.git" ] && [ -f "$_CWD_WT/.git" ]; then
   pass "Test 41-44 の fixture は変わっていない (hook は何も実行しない)"

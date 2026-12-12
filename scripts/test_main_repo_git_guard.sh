@@ -1990,7 +1990,7 @@ for c in "${_t54_ok_t[@]}"; do
 done
 
 echo ""
-echo "--- Test 55 (#493 P2 / §17.26): 書いたファイルを実行する別の書き方 (命令の前の入力の指定・exec の fd 0 も)・主 checkout 出発の git の exec 系の値 ---"
+echo "--- Test 55 (#493 P2 / §17.26): 書いたファイルを実行する別の書き方 (命令の前の入力の指定・exec の fd 0 と fd の複製・パイプ前段の入力の指定も)・主 checkout 出発の git の exec 系の値 ---"
 # P2-1 (cwd=W / W/scripts): 書いたファイル f の中身が置換・リダイレクト・パイプで命令になる形 (入力の指定は _redirect_inputs の 1 か所)
 _t55_deny_wt=(
   "${_t54_pre}"'bash -c "$(cat < f)"'
@@ -2056,6 +2056,31 @@ _t55_deny_wt=(
   "${_t54_pre}"'exec < f; true; bash'
   "${_t54_pre}"'exec <f; xargs -I{} sh -c {}'
   "${_t54_pre}"'exec 0<f; xargs sh -c'
+  # 差し戻し 2 の 1: パイプの前段の命令の前の入力の指定 (前段も seg_stdin の 1 か所で読む)
+  "${_t54_pre}"'<f cat | bash'
+  "${_t54_pre}"'< f cat | bash'
+  "${_t54_pre}"'0<f cat | bash'
+  "${_t54_pre}"'0<f head | sh'
+  "${_t54_pre}"'<f head | sh'
+  "${_t54_pre}"'<>f cat | bash'
+  "${_t54_pre}"'X=1 <f cat | bash'
+  "${_t54_pre}"'exec 3<f; <&3 cat | bash'
+  "${_t54_pre}"'<&$FD cat | bash'
+  "${_t54_pre}"'<f cat | tee /dev/null | bash'
+  "${_t54_pre}"'0<f cat | xargs sh -c'
+  "${_t54_pre}"'<f cat | xargs -I{} sh -c {}'
+  "${_t54_pre}"'exec 3<f; <&3 cat | xargs sh -c'
+  # 差し戻し 2 の 2: exec の fd の複製で fd 0 を f にした形 (N<&M は fdmap[N] = fdmap[M]・M が決まらなければ fail-closed)
+  "${_t54_pre}"'exec 3<f 0<&3; bash'
+  "${_t54_pre}"'exec 3<f; exec 0<&3; bash'
+  "${_t54_pre}"'exec 3<f; exec <&3; bash'
+  "${_t54_pre}"'exec 3<f; exec <&3; sh -s'
+  "${_t54_pre}"'exec 3<f; exec 4<&3; exec 0<&4; bash'
+  "${_t54_pre}"'exec 3<f; exec 4<&3; bash <&4'
+  "${_t54_pre}"'exec {fd}<f; exec 0<&$fd; bash'
+  "${_t54_pre}"'exec 0<&$FD; bash'
+  "${_t54_pre}"'exec 3<f; exec 0<&3; xargs sh -c'
+  "${_t54_pre}"'exec 3<f; exec <&3; xargs -I{} sh -c {}'
 )
 for c in "${_t55_deny_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
@@ -2105,6 +2130,17 @@ _t55_ok_wt=(
   "${_t54_pre}"'exec 0<f; cat'
   "${_t54_pre}"'exec <f; xargs echo'
   "${_t54_pre}"'< f xargs echo'
+  "${_t54_pre}"'<f cat | grep x'
+  "${_t54_pre}"'<f cat | xargs echo'
+  "${_t54_pre}"'exec 3<f; exec 0<&3; cat'
+  "${_t54_pre}"'exec 3<f; exec 0<&3; xargs echo'
+  'exec </dev/null; bash scripts/test.sh'
+  'exec 3>&1; bash scripts/test.sh'
+  'exec 0<&-; bash scripts/test.sh'
+  'exec 3<README.md; exec 0<&3; bash scripts/test.sh'
+  '<README.md cat | grep x'
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''<f cat | bash'
+  "cat > f <<'EOF'"$'\n'"make test"$'\n'"EOF"$'\n''exec 3<f; exec 0<&3; bash'
   'exec 3<README.md; <&3 cat'
   'exec <README.md; bash -c "make test"'
   '< README.md bash scripts/test.sh'

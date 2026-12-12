@@ -2479,6 +2479,21 @@ _t57_deny_wt=(
   "GIT_PAGER=\"\$X && $_t57_up\" git log"
   "Q=\"\$X && $_t57_up\" git --config-env=core.pager=Q log"
   "v=\"$_t57_up \$X\"; git -c core.pager=\"\$v\" log"
+  # 差し戻し 2: env の引数で定義した名前を --config-env で渡す形 (前置きの Q=… git --config-env と同じ判定)
+  'env Q="$(cat f)" git --config-env=core.pager=Q log'
+  'v=$(cat f); env Q="$v" git --config-env=core.pager=Q log'
+  "env Q=\"\$X && $_t57_up\" git --config-env=core.pager=Q log"
+  "env Q='$_t57_up' git --config-env=core.pager=Q log"
+  'env -i Q="$(cat f)" git --config-env=core.pager=Q log'
+  "env -i Q='$_t57_up' git --config-env=core.pager=Q log"
+  'X=1 env Q="$(cat f)" git --config-env=core.pager=Q log'
+  "X=1 env Q='$_t57_up' git --config-env=core.pager=Q log"
+  'env A=1 Q="$(cat f)" git --config-env=core.pager=Q log'
+  "env A=1 Q='$_t57_up' git --config-env=core.pager=Q log"
+  'env Q="$(cat f)" git --config-env core.pager=Q log'
+  "env Q='$_t57_up' git --config-env core.pager=Q log"
+  'read v < f; env Q="$v" git --config-env=core.pager=Q log'
+  'command env Q="$(cat f)" git --config-env=core.pager=Q log'
   "git -c interactive.diffFilter='$_t57_up' add -p"
   "git -c gpg.program='$_t57_up' commit -S"
   "git -c gpg.ssh.program='$_t57_up' commit -S"
@@ -2499,6 +2514,17 @@ for c in "${_t57_deny_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
     STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
     _assert_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B): $c" "$EXIT" "$STDOUT"
+  done
+done
+# 差し戻し 2: exec キーの全部で env の引数の名前を --config-env で渡す形 (W / W/scripts)
+for k in core.pager core.editor core.sshCommand core.askPass core.fsmonitor core.gitProxy sequence.editor pager.log \
+         interactive.diffFilter diff.external diff.x.textconv difftool.x.cmd merge.x.driver filter.x.clean gpg.program \
+         credential.helper; do
+  for c in "env Q=\"\$(cat f)\" git --config-env=$k=Q log" "env Q='$_t57_up' git --config-env=$k=Q log"; do
+    for d in "$_CWD_WT" "$_CWD_WT/scripts"; do
+      STDOUT=$(_run_cwd "$c" "$d" "${_target_env[@]}"); EXIT=$?
+      _assert_blocked "cwd=${d#$FAKE_TARGET} (#495 PR-B 差し戻し 2): $c" "$EXIT" "$STDOUT"
+    done
   done
 done
 # W/scripts からだけ主 checkout に届く形 (GIT_PREFIX=scripts/ の分だけ深い)
@@ -2598,6 +2624,11 @@ _t57_ok_wt=(
   'export PAGER="$PAGER"; git log'
   'Q="ssh -i $HOME/.ssh/k" git --config-env=core.sshCommand=Q fetch'
   'K="$HOME/.ssh/k"; GIT_SSH_COMMAND="ssh -i $K" git fetch'
+  # 差し戻し 2: env の引数でも外から来た変数・固定の日常の値は OK のまま
+  'env Q="$PAGER" git --config-env=core.pager=Q log'
+  'env Q="ssh -i $HOME/.ssh/k" git --config-env=core.sshCommand=Q fetch'
+  'env Q=less git --config-env=core.pager=Q log'
+  'env -i Q=less git --config-env=core.pager=Q log'
 )
 for c in "${_t57_ok_wt[@]}"; do
   for d in "$_CWD_WT" "$_CWD_WT/scripts"; do

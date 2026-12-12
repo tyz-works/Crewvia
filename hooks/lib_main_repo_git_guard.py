@@ -2470,11 +2470,19 @@ def _git_env(words, k, cmd_env):
     """#495 (§17.28.2): segment の git (words[k]) に渡る env (名前 -> (値, 決まるか))。同じコマンドの export / 代入
     (cmd_env) に、命令の前置き・`env X=…` の代入 (words[:k]) を重ねる。"""
     env = dict(cmd_env)
-    for w, ok in words[:k]:
-        if _ASSIGN_RE.match(w):
-            name, val = w.split('=', 1)
-            env[name] = (val, ok)
+    for name, val, ok in _prefix_assigns(words, k):
+        env[name] = (val, ok)
     return env
+
+
+def _prefix_assigns(words, k=None):
+    """#495 差し戻し 2 (§17.28.4): segment の命令 (words[k]。既定は _seg_command の位置) の前に書いた代入 (名前, 値, 決まるか) の列。
+    命令の前置き (`Q=… git`) と包みの引数 (`env Q=… git`・`env -i Q=…`・`X=1 env A=1 Q=…`・`command`) を同じ 1 か所で数える
+    (_git_env が git に渡る env を、_command_unresolved_names が同じコマンドで定義した名前を、どちらもここから読む)。"""
+    if k is None:
+        sc = _seg_command(words)
+        k = sc[2] if sc is not None else len(words)
+    return [tuple(w.split('=', 1)) + (ok,) for w, ok in words[:k] if _ASSIGN_RE.match(w)]
 
 
 def _command_env(parsed):
@@ -2497,7 +2505,7 @@ _DEFINE_ANY_HEADS = frozenset({'source', '.', 'eval'})
 
 def _command_unresolved_names(parsed, cwd):
     """#495 差し戻し 1 (§17.28.4): 同じコマンドの中で「決まらない形で作られた値」を持つ変数の名前。(名前の集合, 何でもありうるか)。
-    - 代入 (`X=…` / export / declare … / 命令の前置き) の値が置換 (`$(…)`・`` `…` ``・`<(…)`) を含むか、この集合の変数を参照する
+    - 代入 (`X=…` / export / declare … / 命令の前置き・`env X=…` の引数 (_prefix_assigns)) の値が置換 (`$(…)`・`` `…` ``・`<(…)`) を含むか、この集合の変数を参照する
       (2 段以上の `a=$(…); b="$a"` も追う)。外から来た変数だけを参照する代入 (`K="$HOME/.ssh/k"`) は入れない
     - read / mapfile / readarray / printf -v / for / select / getopts が定義しうる名前 (語のうち名前の形のもの全部 = 多めに数える。
       mapfile / readarray は既定の MAPFILE も)
@@ -2508,10 +2516,7 @@ def _command_unresolved_names(parsed, cwd):
     返り値の 3 つ目は、同じコマンドの代入の値 (名前 -> 書いた値の列。_inherited_env_text が外から来た変数と取り違えないため)。"""
     names, assigns, any_def = set(), [], False
     for words, _sep, cur in _walk_segments(parsed, cwd):
-        k = 0
-        while k < len(words) and _ASSIGN_RE.match(words[k][0]):
-            assigns.append(tuple(words[k][0].split('=', 1)) + (words[k][1],))
-            k += 1
+        assigns += _prefix_assigns(words)  # 命令の前置き・`env Q=…` の引数 (差し戻し 2: 前置きと同じ 1 か所で数える)
         for name, val, ok in _assignments(words):
             assigns.append((name, val, ok))
         sc = _seg_command(words)

@@ -1,0 +1,8 @@
+✻ Cogitated for 1s · done 2:31 PM
+                                                         ctrl+g to edit in Vim
+────────────────────────────────────────────────────────────────────────────────
+❯ line one
+  line two
+────────────────────────────────────────────────────────────────────────────────
+  📁 t001-irc 🌿 task/20261213-irc-relay-suggestion-draft/t001-irc │ Haiku 5.…
+  ⏵⏵ auto mode on (shift+tab to cycle)

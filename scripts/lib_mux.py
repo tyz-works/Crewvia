@@ -552,6 +552,17 @@ class _Backend:
     def capture(self, name: str) -> str:
         raise NotImplementedError
 
+    def capture_styled(self, name: str) -> Optional[str]:
+        """The screen **with its display attributes** (VT sequences), or None.
+
+        None = "not available" (backend without it, pane not found, read
+        failed).  `capture()` drops colour / faint, so a caller that has to
+        tell Claude Code's faint input suggestion from typed text asks here
+        (IRC's `lib_irc_relay.suggestion_only`).  Default: None — only a
+        backend whose styled output was measured implements it.
+        """
+        return None
+
     def list(self, suffix: Optional[str] = None) -> List[str]:
         raise NotImplementedError
 
@@ -5955,6 +5966,15 @@ class RexBackend(_Backend):
             return ""
         return self._capture_block(ids["block_id"])
 
+    def capture_styled(self, name: str) -> Optional[str]:
+        self._guard("capture", name)
+        ids = self._resolve(name)
+        if ids is None:
+            return None
+        res = _rex_run(["capture", "-b", ids["block_id"], "--trim",
+                        "--format=vt"])
+        return res.out if res is not None and res.rc == 0 and res.out else None
+
     def list(self, suffix: Optional[str] = None) -> List[str]:
         ids, err = self._session_ids()
         if err or len(ids) != 1:
@@ -6839,6 +6859,9 @@ class Mux:
 
     def capture(self, name: str) -> str:
         return self._backend.capture(name)
+
+    def capture_styled(self, name: str) -> Optional[str]:
+        return self._backend.capture_styled(name)
 
     def list(self, suffix: Optional[str] = None) -> List[str]:
         return self._backend.list(suffix=suffix)

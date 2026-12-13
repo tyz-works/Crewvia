@@ -807,6 +807,7 @@ _DIALOG_OPTION_RE = re.compile(r'[❯›]\s*\d{1,2}[.)]\s*\S')
 _PROMPT_WINDOW = 12             # `❯` の入力欄を探す末尾の行数 (全画面を探さない = スクロールバックの古い `❯` を拾わない)
 _DIALOG_WINDOW = 30
 _BOX_MAX_LINES = 8
+_VT_TAIL_LINES = 100             # 属性つきの画面で解析する末尾の行数 (capture はスクロールバック全体を返す)
 
 
 def _is_rule(line):
@@ -868,6 +869,22 @@ def classify_pane(screen):
     return {'empty': 'ready', 'nonempty': 'draft'}.get(box, 'unknown')
 
 
+def _box_bounds(lines):
+    """入力欄の枠 → `(❯ の行番号, 下の罫線の行番号)`。見つからない・大きすぎる → None。"""
+    tail_start = max(0, len(lines) - _PROMPT_WINDOW)
+    prompt = None
+    for i in range(len(lines) - 1, tail_start - 1, -1):
+        if lines[i].startswith('❯'):
+            prompt = i
+            break
+    if prompt is None or prompt == 0 or not _is_rule(lines[prompt - 1]):
+        return None
+    for j in range(prompt + 1, min(len(lines), prompt + 1 + _BOX_MAX_LINES + 1)):
+        if _is_rule(lines[j]):
+            return prompt, j
+    return None
+
+
 def input_box_state(screen):
     """画面の**入力欄の枠の中だけ**を見る → `empty` / `nonempty` / `unknown`。
 
@@ -877,21 +894,10 @@ def input_box_state(screen):
     if not isinstance(screen, str) or not screen.strip():
         return 'unknown'
     lines = screen.splitlines()
-    tail_start = max(0, len(lines) - _PROMPT_WINDOW)
-    prompt = None
-    for i in range(len(lines) - 1, tail_start - 1, -1):
-        if lines[i].startswith('❯'):
-            prompt = i
-            break
-    if prompt is None or prompt == 0 or not _is_rule(lines[prompt - 1]):
+    bounds = _box_bounds(lines)
+    if bounds is None:
         return 'unknown'
-    lower = None
-    for j in range(prompt + 1, min(len(lines), prompt + 1 + _BOX_MAX_LINES + 1)):
-        if _is_rule(lines[j]):
-            lower = j
-            break
-    if lower is None:
-        return 'unknown'
+    prompt, lower = bounds
     for k, line in enumerate(lines[prompt:lower]):
         body = line.strip()
         if k == 0 and body.startswith('❯'):
@@ -901,6 +907,79 @@ def input_box_state(screen):
         if body:
             return 'nonempty'
     return 'empty'
+
+
+# 入力候補 (prompt suggestion / 起動直後の `Try "…"`) は、Claude Code が入力欄に薄字 (SGR 2) で描く。人が打った文字には
+# SGR 2 が付かない (2.1.346 を Rex の `capture --format=vt` で実測。`tests/fixtures/irc/input-*.vt`)。色は根拠にしない
+# (スラッシュコマンドの引数ヒントは灰色だが SGR 2 ではなく、前に本物の文字がある)。
+_VT_TOKEN_RE = re.compile(
+    r'\x1b\[(?P<params>[0-9;:]*)(?P<final>[mC])'               # SGR と「カーソルを右へ」
+    r'|(?P<osc>\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))'                # OSC (リンク等。文字を持たない)
+    r'|(?P<other>\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])?)'     # 知らないエスケープ
+    r'|(?P<text>[^\x1b]+)')
+
+
+def _sgr_dim(params, dim):
+    """SGR の引数列を当てた後の dim (薄字) の状態。色の引数 (`38;2;r;g;b` 等) の 2 は dim ではない。"""
+    codes = params.split(';')
+    i = 0
+    while i < len(codes):
+        code = codes[i]
+        if code in ('38', '48', '58'):
+            mode = codes[i + 1] if i + 1 < len(codes) else ''
+            i += {'5': 3, '2': 5}.get(mode, 1)
+            continue
+        if code == '2':
+            dim = True
+        elif code in ('', '0', '22'):
+            dim = False
+        i += 1                                      # `38:2::r:g:b` は 1 つの引数 (読み飛ばすだけ)
+    return dim
+
+
+def _parse_vt(screen):
+    """vt の画面の末尾 → 行のリスト `(文字列, 薄字でない文字がある, 薄字の文字がある, 知らないエスケープがある)`。
+
+    SGR の状態は行をまたいで持ち越す (窓より前からの薄字は持ち込まれない = 薄字でない側 = 下書き)。`❯` で始まる行の `❯` 自身はどちらにも数えない。
+    """
+    dim = False
+    out = []
+    for raw in screen.split('\n')[-_VT_TAIL_LINES:]:
+        text, plain, faint, odd = '', False, False, False
+        for token in _VT_TOKEN_RE.finditer(raw.rstrip('\r')):
+            if token.group('final') == 'm':
+                dim = _sgr_dim(token.group('params'), dim)
+            elif token.group('final') == 'C':
+                n = token.group('params')
+                text += ' ' * min(int(n) if n.isdigit() else 1, 1000)
+            elif token.group('other') is not None:
+                odd = True
+            elif token.group('text') is not None:
+                chunk = token.group('text')
+                body = chunk[1:] if not text and chunk.startswith('❯') else chunk
+                if body.strip():
+                    faint, plain = (True, plain) if dim else (faint, True)
+                text += chunk
+        out.append((text, plain, faint, odd))
+    return out
+
+
+def suggestion_only(vt_screen):
+    """vt の画面の入力欄に**薄字の文字だけ**がある (= 入力候補で、人の下書きではない) なら True。
+
+    False は「候補と言い切れない」— 枠が無い・空・薄字でない文字が 1 つでもある・知らないエスケープがある。
+    """
+    if not isinstance(vt_screen, str) or not vt_screen:
+        return False
+    rows = _parse_vt(vt_screen)
+    while rows and not rows[-1][0].strip():
+        rows.pop()                                  # `--trim` の残り (制御列だけの行) を末尾の窓に数えない
+    bounds = _box_bounds([row[0] for row in rows])
+    if bounds is None:
+        return False
+    inside = rows[bounds[0]:bounds[1]]
+    return (any(faint for _, _, faint, _ in inside)
+            and not any(plain or odd for _, plain, _, odd in inside))
 
 
 # ---------------------------------------------------------------------------
@@ -953,16 +1032,29 @@ def _pane_state(mux, window):
     if status == 'blocked':
         return 'dialog'
     try:
-        return classify_pane(mux.capture(window))
+        state = classify_pane(mux.capture(window))
     except Exception:  # noqa: BLE001
         return 'unknown'
+    return 'ready' if state == 'draft' and _shows_suggestion(mux, window) else state
 
 
 def _box_state(mux, window):
     try:
-        return input_box_state(mux.capture(window))
+        state = input_box_state(mux.capture(window))
     except Exception:  # noqa: BLE001
         return 'unknown'
+    return 'empty' if state == 'nonempty' and _shows_suggestion(mux, window) else state
+
+
+def _shows_suggestion(mux, window):
+    """文字だけでは下書きに見えた入力欄が、属性つきの画面では候補だけか。
+
+    属性を取れない (Rex 以外は None)・読めない・例外は False = 下書きのまま (送らない側)。
+    """
+    try:
+        return suggestion_only(mux.capture_styled(window))
+    except Exception:  # noqa: BLE001 — AttributeError (入口の無い mux) を含む
+        return False
 
 
 def _send_and_verify(mux, window, line, sleep):

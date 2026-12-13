@@ -1,0 +1,7 @@
+✻ Cooked for 1s · done 2:34 PM
+                                                  ctrl+y to paste deleted text
+────────────────────────────────────────────────────────────────────────────────
+❯ /compact  <optional custom summarization instructions>
+────────────────────────────────────────────────────────────────────────────────
+  📁 t001-irc 🌿 task/20261213-irc-relay-suggestion-draft/t001-irc │ Haiku 5.…
+  ⏵⏵ auto mode on (shift+tab to cycle)

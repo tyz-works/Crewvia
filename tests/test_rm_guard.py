@@ -112,6 +112,8 @@ DENY = [
     '{q..s}m -rf {W}/work',
     'rm -{a..z} {W}/work',
     'rm -{a..z}{a..z} {W}/work',
+    'rm -{a..z..2}{a..z..3} {W}/work',
+    '{q..s..1}m -rf {W}/work',
 ]
 PASS = [
     'rm file.txt',

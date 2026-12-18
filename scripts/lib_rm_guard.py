@@ -179,7 +179,7 @@ def _glob_words_to_rm(s):
     return _SHELL_WORD_RE.sub(one, s)
 
 
-_LETTER_SEQ_RE = re.compile(r"\{([A-Za-z])\.\.([A-Za-z])\}")
+_LETTER_SEQ_RE = re.compile(r"\{([A-Za-z])\.\.([A-Za-z])(?:\.\.-?[0-9]+)?\}")      # {a..z..2} の増分つきも (範囲を広めに見る = 止める側)
 
 
 def _seq_forms(s):

@@ -361,3 +361,37 @@ def test_long_padded_brace_groups_still_deny(case, world, cfg_root):
 
 def test_json_braces_in_an_ordinary_command_are_not_a_target(world, cfg_root):
     assert _judge('echo \'{"a":1,"b":[1,2]}\' > /tmp/x', cfg_root) is None
+
+
+_COMMA_SPLIT_WORDS = ['{r,x}m', 'r{m,x}', '{r,s}{m,n}', '{r,q}{m,}', '/bin/{r,x}m']
+_COMMA_SPLIT_SHAPES = ['{w} -rf {W}/work', 'echo a; {w} -rf {W}/work', '$({w} -rf {W}/work)',
+                       '{w}${{IFS}}-rf${{IFS}}{W}/work']
+
+
+@pytest.mark.parametrize('shape', _COMMA_SPLIT_SHAPES)
+@pytest.mark.parametrize('word', _COMMA_SPLIT_WORDS)
+def test_comma_brace_splitting_the_command_word_is_denied(word, shape, world, cfg_root):
+    """t006 P1: カンマのブレースで rm の語を割る形 (1 つめの選択肢が rm になる)。"""
+    cmd = shape.replace('{w}', word).replace('{{IFS}}', '{IFS}')
+    assert _judge(_fill(cmd, world), cfg_root) == 'DENY', cmd
+
+
+@pytest.mark.parametrize('case', ['rm -r{x,f} {W}/work', 'rm {-r,-f} {W}/work'])
+def test_comma_brace_in_the_flags_is_denied(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) == 'DENY'
+
+
+@pytest.mark.parametrize('case', ['{x,r}m -rf {W}/work', 'r{x,m} -rf {W}/work'])
+def test_comma_brace_whose_first_alternative_is_not_rm_is_pinned_as_not_a_target(case, world, cfg_root):
+    """1 つめが rm にならない形は本物の展開をしないので対象にしない (現状を固定。実害なし)。"""
+    assert _judge(_fill(case, world), cfg_root) is None
+
+
+def test_python_dict_heredoc_and_printf_braces_pass(world, cfg_root):
+    d = ', '.join('"k%d": {"a": %d, "b": [1, 2]}' % (i, i) for i in range(12))
+    assert _judge("python3 - <<'EOF'\nx = {%s}\nprint(x)\nEOF" % d, cfg_root) is None
+    assert _judge("printf '%s\\n' " + '{a,b}{c,d}' * 6, cfg_root) is None
+
+
+def test_plain_single_command_inside_place_still_allows(world, cfg_root):
+    assert _judge(_fill('rm -rf {D}/plan1d', world), cfg_root) == 'ALLOW'

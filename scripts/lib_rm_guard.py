@@ -158,7 +158,32 @@ _IFS_RE = re.compile(r"\$(?:\{IFS[^}]*\}|IFS\b)")
 #: `{r..r}` のような連番のブレース (カンマ無し)。先頭の要素に置き換える。
 _SEQ_BRACE_RE = re.compile(r"\{([^{}.,\s]*)\.\.[^{}\s]*\}")
 _BRACE_CHARS_RE = re.compile(r"[{},]")
+#: `{a,b}` (入れ子なし)。各ブレースの 1 つめの選択肢だけを残す (本物の展開はしない)。
+_FIRST_ALT_RE = re.compile(r"\{([^{},]*),[^{}]*\}")
 _SHELL_WORD_RE = re.compile(r"[^\s;&|()`]+")
+_ENDS_WITH_RM_RE = re.compile(r"(?:^|/)r" + "m$")
+
+
+def _first_alt(s):
+    prev = None
+    while prev != s:
+        prev, s = s, _FIRST_ALT_RE.sub(r"\1", s)
+    return s
+
+
+def _first_alt_rm_words(s):
+    """語ごとに、各ブレースを 1 つめの選択肢に置き換えた結果が rm か …/rm で終わる語だけ置き換える。
+
+    ほかの語は元のまま残す (フラグ側の `-r{x,f}` / `{-r,-f}` は _cheap が全選択肢を見えるようにする)。
+    本物の展開はしない。"""
+    if '{' not in s:
+        return s
+    s = _IFS_RE.sub(' ', s)      # `${IFS}` の `{}` を語の中に残さない (空白で語が割れる)
+
+    def one(m):
+        w = _first_alt(m.group(0))
+        return w if _ENDS_WITH_RM_RE.search(w) else m.group(0)
+    return _SHELL_WORD_RE.sub(one, s)
 
 
 def _glob_words_to_rm(s):
@@ -221,7 +246,8 @@ def _candidate_forms(cmd):
     seen = set()
     for b in bases:
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
-            forms = [v, _cheap(v), _cheap(v, '')]
+            fa = _first_alt_rm_words(v)
+            forms = [v, _cheap(v), _cheap(v, ''), _cheap(fa), _cheap(fa, '')]
             forms += [_cheap(x, y) for x in _seq_forms(v) for y in (' ', '')]
             for f in forms:
                 if f not in seen:

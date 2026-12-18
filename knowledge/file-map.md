@@ -34,6 +34,8 @@ skill の判定は none でなく deny。理由に `判定の起動に失敗: rc
 `emit_decision` は reason を stdin（`jq --rawfile`）で渡し、`_DECISION_EMITTED` は jq 成功後に立てる
 （失敗すれば crash guard が deny を出す）。回帰テスト: `tests/test_hook_big_command_argv_e2big.py`。
 
+**rm guard**（再帰 + 強制の rm の判定。全ロールに効く）は Director の承認スキップより前。stdin の hook JSON を `scripts/lib_rm_guard.py` に渡し、起動失敗・出力不正は deny（fail-closed）。設計: `knowledge/rm-guard.md`。
+
 ### `post-tool-use.sh`
 
 PostToolUse hook（ログ投稿）。role=director のときだけ、両デーモンの
@@ -301,6 +303,11 @@ Director が failed の後に `plan.sh release-dep` で解除する形にした�
 **停止スイッチは無い**（長寿命の dispatcher と呼ばれるたびに読み直す plan.sh で
 答えが割れ、消そうとした食い違いをスイッチが作る）。
 設計と比較: `knowledge/failed-dependency-hold.md`
+
+### `lib_rm_guard.py`
+
+再帰 + 強制の rm（rm -r -f 系）の判定の唯一の入口。`hooks/pre-tool-use.sh` が呼ぶだけ。許す場所は config の `rm_guard`（既定は空 = 全部止める）。
+設計・判定の流れ・config の書き方・既知の取りこぼし: `knowledge/rm-guard.md`。テスト: `tests/test_rm_guard.py`。
 
 ### `kai-review.sh`
 

@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fixture_tree import copy_plan_tree  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / "hooks" / "pre-tool-use.sh"
@@ -27,7 +28,10 @@ def fake_repo(tmp_path):
     repo = tmp_path / "repo"
     # hooks/ は丸ごと写す (名前で指して写すと lib を足すたびに CI でだけ赤くなる)
     shutil.copytree(REPO_ROOT / "hooks", repo / "hooks")
+    # rm guard (全ロールに効く・fail-closed) が scripts/lib_rm_guard.py と lib_config を要る
+    copy_plan_tree(repo)
     (repo / "config").mkdir()
+    shutil.copy(REPO_ROOT / "config" / "crewvia.yaml", repo / "config" / "crewvia.yaml")
     shutil.copy(REPO_ROOT / "config" / "skill-permissions.yaml", repo / "config" / "skill-permissions.yaml")
     for slug in (SLUG, OTHER_SLUG):
         (repo / "queue" / "missions" / slug / "tasks").mkdir(parents=True)
@@ -886,7 +890,7 @@ def test_git_fetch_deny_reason_names_the_required_options():
 
 def test_plan_sh_must_resolve_to_the_trusted_script(fake_repo, tmp_path):
     # 指摘 3: コマンド語を cwd に対して解決し、字面と realpath の両方が信頼する plan.sh であること
-    (fake_repo / "scripts").mkdir()
+    (fake_repo / "scripts").mkdir(exist_ok=True)
     (fake_repo / "scripts" / "plan.sh").write_text("#!/bin/bash\n")
     evil = tmp_path / "evil"
     (evil / "scripts").mkdir(parents=True)
@@ -963,7 +967,7 @@ def test_cd_in_the_same_command_does_not_vouch_for_a_relative_plan_sh(fake_repo,
     evil = tmp_path / "evil"
     (evil / "scripts").mkdir(parents=True)
     (evil / "scripts" / "plan.sh").write_text("#!/bin/bash\ntouch victim\n")
-    (fake_repo / "scripts").mkdir()
+    (fake_repo / "scripts").mkdir(exist_ok=True)
     (fake_repo / "scripts" / "plan.sh").write_text("#!/bin/bash\n")
     cmd = tmpl.format(repo=fake_repo)
     # 前提: パイプの中の cd は効かず、元の cwd の plan.sh が走る (本物の bash で確かめる)

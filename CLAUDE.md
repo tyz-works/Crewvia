@@ -81,6 +81,7 @@ scripts/
   lib_task_cards.py     queue / registry / config を読む唯一の入口
   lib_config.py         共通 crewvia.yaml + crewvia.local.yaml を重ねて読む config の唯一の入口（設計: knowledge/machine-local-config.md）
   lib_dep_rules.py      「依存が満たされた」の唯一の定義
+  lib_rm_guard.py       再帰 + 強制の rm の判定（pre-tool-use.sh が全ロールに適用・許す場所は config `rm_guard`・既定は全部止める。設計: knowledge/rm-guard.md）
   lib_daemon_state.py   デーモン側 JSON 状態ストアの入口
   lib_mux.py / .sh      mux 抽象化（tmux / herdr / rex / hc。Rex は RexBackend・ensure-server・kill は pidfd・設計: knowledge/rex-mux-backend.md。hc は HcBackend・handle は address・設計: knowledge/herdr-core-mux-backend.md）
   lib_worker_target.py  Worker の TARGET_DIR 記録

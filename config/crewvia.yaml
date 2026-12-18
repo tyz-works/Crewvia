@@ -386,3 +386,13 @@ irc:
 # 形が違う値（dict でない・list が空・check 名が空文字 など）は通さない（`unknown:config_invalid`）。
 ci:
   required_checks: {}
+
+# ---------------------------------------------------------------------------
+# rm_guard: 再帰 + 強制の rm (rm -r -f 系) を通してよい「消してよい場所」(hooks/pre-tool-use.sh → scripts/lib_rm_guard.py)
+# ---------------------------------------------------------------------------
+# 既定は空 = rm -r -f は全部止める。場所はマシン固有の値なので **共通のこのファイルには書かず** `config/crewvia.local.yaml` に書く。
+# 場所そのもの・`.`・`..` は消せない (真に内側だけ)。コマンドは「絶対パスの rm 1 つだけ・メタ文字なし」のときだけ通る。
+# 設計・判定の流れ: knowledge/rm-guard.md。hook は呼び出しのたびに読むので、変えても再起動は要らない。
+rm_guard:
+  allowed_dirs: []              # 絶対パスのディレクトリ。例 /home/<user>/disposable
+  allowed_name_sequences: []    # どの深さでも一致するディレクトリ名の並び。例 .superpowers/sdd (= <任意>/.superpowers/sdd/<何か>)

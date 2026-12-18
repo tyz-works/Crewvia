@@ -157,6 +157,11 @@ exclude = {
     # Worker を 1 人書くだけ。書き込み先は pytest の使い捨てツリーに閉じ、repo の
     # registry/workers.yaml に書く経路は存在しない。
     root / "tests" / "test_pull_early_refusals_write_nothing.py",
+    # rm-guard (PR #501) の hook テスト。`hook_repo` fixture の `write_text` は pytest の
+    # 使い捨てツリー (`world['root'] / 'hookrepo'`) の `registry/workers.yaml` に role: director の
+    # Worker を 1 人書くだけ。書き込み先は使い捨てツリーに閉じ、repo の registry/workers.yaml に
+    # 書く経路は存在しない。
+    root / "tests" / "test_rm_guard.py",
 }
 proximity = 15
 found = []

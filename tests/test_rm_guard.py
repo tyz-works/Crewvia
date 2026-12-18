@@ -316,5 +316,17 @@ def test_brace_groups_with_quoted_spaces_are_found(case, world, cfg_root):
     assert _judge(_fill(case, world), cfg_root) == 'DENY'
 
 
+@pytest.mark.parametrize('case', [
+    '{rm,"-r -f",{W}/work}',
+    "{rm,'-r -f',{W}/work}",
+])
+def test_long_padded_brace_groups_still_deny(case, world, cfg_root):
+    """security review: 4096 字を超える区間でも、引用つきの {} を素通しにしない。"""
+    pad = ' ' * 5000
+    assert _judge(_fill(case, world) + pad, cfg_root) == 'DENY'
+    assert _judge('echo ' + 'x' * 5000 + ' ; ' + _fill(case, world), cfg_root) == 'DENY'
+    assert _judge('true;' + pad + ';' + _fill(case, world), cfg_root) == 'DENY'
+
+
 def test_json_braces_in_an_ordinary_command_are_not_a_target(world, cfg_root):
     assert _judge('echo \'{"a":1,"b":[1,2]}\' > /tmp/x', cfg_root) is None

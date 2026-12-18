@@ -162,6 +162,8 @@ _BRACE_CHARS = 200_000
 #: 1 つの単語の中の { の数・長さの上限 (これを超える単語は展開せず止める側)。
 _BRACE_WORD_MAX_OPEN = 16
 _BRACE_WORD_MAX_LEN = 1024
+#: カンマを持つ {…} の中に引用符・バックスラッシュ・空白がある (単語ごとの展開では確かめられない形)。
+_QUOTED_OR_SPACED_BRACE_RE = re.compile(r"\{[^{}]*,[^{}]*[\s\"'\\][^{}]*\}|\{[^{}]*[\s\"'\\][^{}]*,[^{}]*\}")
 _WORD_SPLIT_RE = re.compile(r"(\s+|[;&|()`<>])")
 
 
@@ -230,8 +232,15 @@ def _candidate_forms(cmd):
             forms.append(v)
             if '{' in v:
                 forms.append(_brace_expand_words(v, [0, 0]))
-                if len(v) <= _BRACE_WORD_MAX_LEN * 4:           # 長い command は全体展開を省く (普通の長い command を止めない)
-                    forms.append(_brace_expand(v, [0, 0]))      # 空白を含む引用が {} の中にある形 (全体を 1 単語として展開。上限つき)
+                # 空白を含む引用が {} の中にある形: 区切り (; & | 改行) ごとの区間を 1 つの単語として展開する (上限つき)。
+                for seg in re.split(r"[;&|\n]", v):
+                    if '{' not in seg:
+                        continue
+                    if len(seg) <= _BRACE_WORD_MAX_LEN * 4:
+                        forms.append(_brace_expand(seg, [0, 0]))
+                    elif _QUOTED_OR_SPACED_BRACE_RE.search(seg):
+                        raise _TooManyExpansions()              # 長い区間で {} の中に引用・空白がある = 展開で確かめられない。止める側
+                    # 普通の長い区間 (JSON など) は展開を省く (止めない)
                 forms.append(re.sub(r"[{},]", ' ', v))           # 展開で拾えない形の保険 (旧来の区切り置換)
     seen = set()
     for f in forms:

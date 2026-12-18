@@ -171,6 +171,10 @@ _EXTERNAL_RESPONSE = "(E) 外から来る応答。ファイルの状態ストア
 _QUEUE_SIDE = "(Q) queue 側 (registry/daemons の外)。t026 では移していない: "
 
 ALLOWED_JSON_PARSES: dict[tuple[str, str, str], str] = {
+    ("lib_rm_guard.py", "main", "json.loads(sys.stdin.read())"):
+        "PreToolUse hook の stdin (Claude Code が渡すツール呼び出し)。デーモン側状態ストア "
+        "(registry/daemons) のファイルではない。JSON でない・dict でないときは deny を返す "
+        "(形の検証はこの関数の中で、読めないことを許可に倒さない)",
     # -- (E) herdr の応答 -----------------------------------------------------
     ("lib_review_engine.py", "diagnose", "json.loads(raw_out)"):
         _EXTERNAL_RESPONSE + "失敗した agy の stdout (診断用に status / denied_actions を読むだけ)。"

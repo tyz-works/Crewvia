@@ -230,6 +230,8 @@ def _candidate_forms(cmd):
             forms.append(v)
             if '{' in v:
                 forms.append(_brace_expand_words(v, [0, 0]))
+                if len(v) <= _BRACE_WORD_MAX_LEN * 4:           # 長い command は全体展開を省く (普通の長い command を止めない)
+                    forms.append(_brace_expand(v, [0, 0]))      # 空白を含む引用が {} の中にある形 (全体を 1 単語として展開。上限つき)
                 forms.append(re.sub(r"[{},]", ' ', v))           # 展開で拾えない形の保険 (旧来の区切り置換)
     seen = set()
     for f in forms:

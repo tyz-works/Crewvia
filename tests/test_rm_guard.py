@@ -307,5 +307,14 @@ def test_brace_heavy_input_is_bounded_in_time(world, cfg_root):
         assert time.monotonic() - t < 5, cmd[:40]
 
 
+@pytest.mark.parametrize('case', [
+    '{rm,"-r -f",{W}/work}',
+    "{rm,'-r -f',{W}/work}",
+    '{rm,"-rf",{W}/work} ; true',
+])
+def test_brace_groups_with_quoted_spaces_are_found(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) == 'DENY'
+
+
 def test_json_braces_in_an_ordinary_command_are_not_a_target(world, cfg_root):
     assert _judge('echo \'{"a":1,"b":[1,2]}\' > /tmp/x', cfg_root) is None

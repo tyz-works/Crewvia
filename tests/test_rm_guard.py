@@ -1,0 +1,238 @@
+"""再帰 + 強制の rm の判定 (scripts/lib_rm_guard.py) と hooks/pre-tool-use.sh の結線。設計: knowledge/rm-guard.md
+
+D = 許可した dir (テストの tmp 内)・S = `.superpowers/sdd` の名前の並び。本物のホームも本物のパスも使わない。
+ケースは task t001 の表そのまま。
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fixture_tree import copy_plan_tree  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / 'scripts'))
+import lib_rm_guard as rg  # noqa: E402
+
+ALLOW = [
+    'rm -rf {D}/plan1d',
+    'rm -rf {R}/.superpowers/sdd/2026-x',
+    'rm -fr {D}/a {D}/b',
+    'rm -r -f -- {D}/x',
+    'rm --recursive --force {D}/x',
+    'rm -rf "{D}/with space"',
+    'rm -rf {D}/link',
+    'rm -rf {D}/x/',
+]
+DENY = [
+    'rm -rf {D}/link/x',
+    'rm -rf {D}',
+    'rm -rf {D}/..',
+    'rm -rf {D}/../work',
+    'rm -rf ~/disposable/x',
+    'rm -rf {D}/*',
+    'cd {D} && rm -rf x',
+    'rm -rf disposable/x',
+    'rm -fr {W}/work',
+    'rm -Rf /',
+    'rm -r -f {W}/work',
+    '/bin/rm -rf {D}/x',
+    'sudo rm -rf {D}/x',
+    'find /tmp | xargs rm -rf',
+    'rm -rf {D}/x; rm -rf /home',
+    'rm -rf {D}/$X',
+    'rm -rf {R}/.superpowers/sdd',
+    'rm -rf {R}/.superpowers',
+    '"rm" -rf {W}/work',
+    '\\rm -rf {W}/work',
+    'echo x && rm -rf {W}/work',
+    'bash -c "rm -rf {W}/work"',
+    "sh -c 'rm -rf /home'",
+    'env rm -rf {W}/work',
+    'find . -exec rm -rf {{}} +',
+    # 取りこぼしやすい形 (迷ったら止める)
+    'r""m -rf {W}/work',
+    'rm -r "{W}/a;b" -f',
+    'rm -rf {D}/x > /dev/null',
+    'rm -rf {D}/x\nrm -rf /home',
+    'command rm -rf {W}/work',
+    'rm -rf',
+]
+PASS = [
+    'rm file.txt',
+    'rm -r {W}/x',
+    'rm -f /tmp/x',
+    'git status',
+    'echo farm -rf',
+    'rm -r a && git push -f',
+]
+
+
+@pytest.fixture
+def world(tmp_path):
+    root = tmp_path / 'root'
+    D = root / 'disposable'
+    R = root / 'repo'
+    W = root / 'work'
+    for d in (D / 'plan1d', D / 'a', D / 'b', D / 'x', D / 'with space', R / '.superpowers' / 'sdd' / '2026-x', W / 'work'):
+        d.mkdir(parents=True)
+    (D / 'link').symlink_to(W / 'work')
+    (D / 'link2').symlink_to(W / 'work')
+    return {'D': str(D), 'R': str(R), 'W': str(W), 'root': root}
+
+
+def _write_cfg(root, dirs, seqs):
+    """crewvia.yaml だけを置いた偽の repo root (local は無い)。"""
+    (root / 'config').mkdir(parents=True, exist_ok=True)
+    body = 'rm_guard:\n  allowed_dirs: %s\n  allowed_name_sequences: %s\n' % (json.dumps(dirs), json.dumps(seqs))
+    (root / 'config' / 'crewvia.yaml').write_text(body)
+    return root
+
+
+def _judge(cmd, repo_root):
+    v = rg.judge_command(cmd, repo_root)
+    return None if v is None else ('ALLOW' if v.reason is None else 'DENY')
+
+
+def _fill(case, w):
+    return case.replace('{D}', w['D']).replace('{R}', w['R']).replace('{W}', w['W']).replace('{{}}', '{}')
+
+
+@pytest.fixture
+def cfg_root(world):
+    return _write_cfg(world['root'] / 'cfg', [world['D']], ['.superpowers/sdd'])
+
+
+@pytest.mark.parametrize('case', ALLOW)
+def test_allow(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) == 'ALLOW'
+
+
+@pytest.mark.parametrize('case', DENY)
+def test_deny(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) == 'DENY'
+
+
+@pytest.mark.parametrize('case', PASS)
+def test_pass_guard_does_nothing(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) is None
+
+
+@pytest.mark.parametrize('case', ALLOW)
+def test_empty_config_denies_every_allow_case(case, world):
+    empty = _write_cfg(world['root'] / 'empty', [], [])
+    assert _judge(_fill(case, world), empty) == 'DENY'
+
+
+@pytest.mark.parametrize('dirs,seqs', [('"x"', '1'), ('{}', '{}'), ('["relative"]', '["", "..", "a/../b"]'), ('["/"]', '[]')])
+def test_malformed_places_allow_nothing(dirs, seqs, world):
+    root = world['root'] / 'bad'
+    (root / 'config').mkdir(parents=True)
+    (root / 'config' / 'crewvia.yaml').write_text('rm_guard:\n  allowed_dirs: %s\n  allowed_name_sequences: %s\n' % (dirs, seqs))
+    assert _judge('rm -rf %s/plan1d' % world['D'], root) == 'DENY'
+    assert _judge('rm -rf /etc/x', root) == 'DENY'
+
+
+def test_unreadable_config_denies(world):
+    root = world['root'] / 'broken'
+    (root / 'config').mkdir(parents=True)
+    (root / 'config' / 'crewvia.yaml').write_text('rm_guard: [unclosed\n')
+    assert _judge('rm -rf %s/plan1d' % world['D'], root) == 'DENY'
+
+
+def test_missing_config_denies(world):
+    root = world['root'] / 'nothing'
+    root.mkdir()
+    assert _judge('rm -rf %s/plan1d' % world['D'], root) == 'DENY'
+
+
+def test_non_recursive_rm_is_not_judged_even_when_config_is_broken(world):
+    root = world['root'] / 'broken2'
+    (root / 'config').mkdir(parents=True)
+    (root / 'config' / 'crewvia.yaml').write_text('rm_guard: [unclosed\n')
+    assert _judge('rm file.txt', root) is None
+
+
+def test_shipped_default_is_empty():
+    places = rg.load_places(REPO)
+    assert places == ([], [])
+
+
+# ---- hook 経由 (pre-tool-use.sh に JSON を流す) ----
+
+def _run_hook(payload, repo, agent='Hana', extra_env=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CREWVIA_') and k not in ('TASK_ID', 'TARGET_DIR')}
+    env.update({'AGENT_NAME': agent, 'CREWVIA_REPO': str(repo), 'CREWVIA_TASKVIA': 'disabled', 'CREWVIA_MUX_TEST_ISOLATION': '1'})
+    env.update(extra_env or {})
+    p = subprocess.run(['bash', str(repo / 'hooks' / 'pre-tool-use.sh')], input=json.dumps(payload),
+                       capture_output=True, text=True, env=env, timeout=60)
+    return p
+
+
+def _decision(p):
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                return json.loads(line)['hookSpecificOutput']
+            except (ValueError, KeyError):
+                pass
+    return None
+
+
+@pytest.fixture
+def hook_repo(world):
+    """hooks と scripts の lib だけを写した使い捨ての repo。config は rm_guard の許可つき。director の registry も置く。"""
+    root = world['root'] / 'hookrepo'
+    shutil.copytree(REPO / 'hooks', root / 'hooks')
+    copy_plan_tree(root)
+    (root / 'config').mkdir()
+    for f in (REPO / 'config').glob('*.yaml'):
+        shutil.copy(f, root / 'config' / f.name)
+    _write_cfg(root, [world['D']], ['.superpowers/sdd'])
+    (root / 'registry').mkdir()
+    (root / 'registry' / 'workers.yaml').write_text('workers:\n  - name: Sora\n    role: director\n')
+    return root
+
+
+@pytest.mark.parametrize('agent', ['Hana', 'Sora'])   # Sora は registry 上の director
+def test_hook_denies_outside_place_for_every_role(agent, world, hook_repo):
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf %s/work' % world['W']}}, hook_repo, agent)
+    d = _decision(p)
+    assert d and d['permissionDecision'] == 'deny' and '[rm-guard]' in d['permissionDecisionReason'], (p.stdout, p.stderr)
+
+
+def test_hook_allows_inside_place_for_director(world, hook_repo):
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf %s/plan1d' % world['D']}}, hook_repo, 'Sora')
+    assert p.returncode == 0
+    d = _decision(p)
+    assert d is None or d['permissionDecision'] != 'deny', (p.stdout, p.stderr)
+
+
+def test_hook_director_non_rm_command_still_passes(world, hook_repo):
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, hook_repo, 'Sora')
+    assert p.returncode == 0 and _decision(p) is None
+
+
+def test_hook_fails_closed_when_lib_is_broken(world, hook_repo):
+    (hook_repo / 'scripts' / 'lib_rm_guard.py').write_text('raise SystemExit(7)\n')
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, hook_repo, 'Sora')
+    d = _decision(p)
+    assert d and d['permissionDecision'] == 'deny' and 'fail-closed' in d['permissionDecisionReason']
+
+
+def test_hook_fails_closed_when_lib_prints_garbage(world, hook_repo):
+    (hook_repo / 'scripts' / 'lib_rm_guard.py').write_text('print("allow")\n')
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, hook_repo, 'Sora')
+    d = _decision(p)
+    assert d and d['permissionDecision'] == 'deny'
+
+
+def test_settings_no_longer_has_blanket_deny():
+    s = json.loads((REPO / '.claude' / 'settings.json').read_text())
+    deny = s['permissions']['deny']
+    assert not any(x.startswith('Bash(rm') for x in deny)
+    assert 'Bash(git push --force:*)' in deny

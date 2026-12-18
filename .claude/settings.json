@@ -48,8 +48,7 @@
       "Bash(git push --force:*)",
       "Bash(git push -f:*)",
       "Bash(git push origin main:*)",
-      "Bash(git push origin master:*)",
-      "Bash(rm -rf:*)"
+      "Bash(git push origin master:*)"
     ]
   },
   "hooks": {

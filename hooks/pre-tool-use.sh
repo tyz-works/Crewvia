@@ -61,6 +61,38 @@ _crash_guard_early() {
 }
 trap '_crash_guard_early' EXIT
 
+# stdin の hook JSON は 1 回だけ読む (下の rm guard が Director 分岐より前で使う)
+INPUT="$(cat)"
+
+# --- rm guard: 再帰 + 強制の rm (rm -r -f 系) の判定。全ロール (Director 含む) に効く ---
+# Director の承認スキップより前に置く = バイパスできない位置 (構造ガードと同じ扱い)。
+# 判定は scripts/lib_rm_guard.py の 1 か所 (knowledge/rm-guard.md)。command は stdin で渡す (argv の E2BIG を避ける)。
+# 何も出さない = 対象外か許可。deny の hook JSON を出したらそのまま返す。起動失敗・想定外の出力は deny (fail-closed)。
+# Bash の入力に見えるものだけ起動する (Bash 以外のツールは対象外)。
+case "$INPUT" in
+  *Bash*)
+    _RMG_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/lib_rm_guard.py"
+    _RMG_RC=0
+    _RMG_OUT="$(printf '%s' "$INPUT" | python3 "$_RMG_PY" 2>/dev/null)" || _RMG_RC=$?
+    if [ "$_RMG_RC" -ne 0 ]; then
+      echo "[pre-tool-use] 🚫 rm guard: 判定の起動に失敗 (fail-closed) rc=${_RMG_RC}" >&2
+      printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[rm-guard] 判定の起動に失敗したため拒否します (fail-closed)"}}'
+      _DECISION_EMITTED=true
+      exit 0
+    fi
+    if [ -n "$_RMG_OUT" ]; then
+      case "$_RMG_OUT" in
+        '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'*) ;;
+        *) _RMG_OUT='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[rm-guard] 判定の出力が不正なため拒否します (fail-closed)"}}' ;;
+      esac
+      echo "[pre-tool-use] 🚫 rm guard: rm -r -f を止めました" >&2
+      printf '%s\n' "$_RMG_OUT"
+      _DECISION_EMITTED=true
+      exit 0
+    fi
+    ;;
+esac
+
 # Director は承認不要 — registry で role: director を確認して即通過
 _CREWVIA_REPO_EARLY="${CREWVIA_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 _REGISTRY="${_CREWVIA_REPO_EARLY}/registry/workers.yaml"
@@ -161,8 +193,7 @@ if [ -z "$TASK_ID" ] && [ -n "$AGENT_NAME" ]; then
   fi
 fi
 
-# stdin から hook の JSON ペイロードを読む
-INPUT="$(cat)"
+# stdin から hook の JSON ペイロードを読む (INPUT は上で読み済み)
 TOOL_NAME="$(echo "$INPUT" | jq -r '.tool_name // "unknown"')"
 TOOL_INPUT="$(echo "$INPUT" | jq -c '.tool_input // {}' 2>/dev/null || echo '{}')"
 

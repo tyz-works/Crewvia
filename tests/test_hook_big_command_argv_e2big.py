@@ -19,6 +19,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fixture_tree import copy_plan_tree  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 HOOKS_SRC = Path(os.environ.get("CREWVIA_TEST_HOOKS_SRC", REPO / "hooks"))
@@ -32,6 +33,8 @@ def hook_root(tmp_path):
     root = tmp_path / "repo"
     shutil.copytree(HOOKS_SRC, root / "hooks")
     shutil.copytree(REPO / "config", root / "config")
+    # rm guard (全ロールに効く・fail-closed) が scripts/lib_rm_guard.py を要る
+    copy_plan_tree(root)
     (root / "registry").mkdir()
     (root / ".git").mkdir()                 # main repo guard の対象 (anchor が main checkout)
     return root

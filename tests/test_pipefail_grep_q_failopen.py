@@ -23,6 +23,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fixture_tree import copy_plan_tree  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 PAD = 100_000          # 64KB（pipe buffer）超・単一 argv の上限 128KB 未満
@@ -68,6 +69,7 @@ def hook_root(tmp_path):
     root = tmp_path / "repo"
     shutil.copytree(REPO / "hooks", root / "hooks")
     shutil.copytree(REPO / "config", root / "config")
+    copy_plan_tree(root)   # rm guard (fail-closed) が scripts/lib_rm_guard.py を要る
     (root / "registry").mkdir()
     return root
 

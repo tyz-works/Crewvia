@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixture_tree import copy_plan_tree  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "hooks"))
@@ -144,6 +145,7 @@ def hook_root(tmp_path):
     root = tmp_path / "repo"
     shutil.copytree(REPO / "hooks", root / "hooks")
     shutil.copytree(REPO / "config", root / "config")
+    copy_plan_tree(root)   # rm guard (fail-closed) が scripts/lib_rm_guard.py を要る
     (root / "registry").mkdir()
     # registry への書き込みは lib_registry の入口を通す (構造ガード test_registry_lock.sh)
     sys.path.insert(0, str(REPO / "scripts"))

@@ -18,6 +18,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -32,7 +33,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import lib_config as _config  # noqa: E402
 
 #: 判定の対象になる rm の単語 (コマンドの頭になりうる位置: 行頭・空白・区切り・引用符・パス区切り・バックスラッシュの直後)。
-_RM_WORD = re.compile(r"(?:^|[\s;&|(`{,/\\\"'])rm(?=[\s;\"')`,}]|$)")
+_RM_WORD = re.compile(r"(?:^|[\s;&|(`{,/\\\"'])rm(?=[\s;\"')`,}$\\]|$)")
 #: rm の直後の `)` / バッククォート (空白・; を挟んでもよい)。その後ろが rm の引数として続く ($(which rm) -rf x)。
 _AFTER_RM_CLOSE = re.compile(r"[\s;]*[)`]+")
 #: 通すコマンドに含めてはいけない文字 (結合・置換・展開・リダイレクト・glob・エスケープ・改行)。
@@ -151,135 +152,64 @@ def _unwrap_ansi_c(cmd):
     return _ANSI_C_RE.sub(lambda m: _decode_ansi_c(m.group(1)), cmd)
 
 
-class _TooManyExpansions(Exception):
-    pass
+_LINE_CONT_RE = re.compile(r"\\\r?\n")
+#: `$IFS` / `${IFS}` / `${IFS:0:1}` (bash は空白で語を割る)。
+_IFS_RE = re.compile(r"\$(?:\{IFS[^}]*\}|IFS\b)")
+#: `{r..r}` のような連番のブレース (カンマ無し)。先頭の要素に置き換える。
+_SEQ_BRACE_RE = re.compile(r"\{([^{}.,\s]*)\.\.[^{}\s]*\}")
+_BRACE_CHARS_RE = re.compile(r"[{},]")
+_SHELL_WORD_RE = re.compile(r"[^\s;&|()`]+")
 
 
-#: ブレース展開の結果の上限。超えたら展開しきれないので「見つかった」側に倒す (judge_command が { を理由に止める)。
-_BRACE_LIMIT = 1024
-#: 展開で作る文字列の長さの合計の上限 (処理量の上限。超えたら同じく止める側)。
-_BRACE_CHARS = 200_000
-#: 1 つの単語の中の { の数・長さの上限 (これを超える単語は展開せず止める側)。
-_BRACE_WORD_MAX_OPEN = 16
-_BRACE_WORD_MAX_LEN = 1024
-#: カンマを持つ {…} の中に引用符・バックスラッシュ・空白がある (単語ごとの展開では確かめられない形)。
-def _has_risky_brace_group(s):
-    """カンマを持つ {…} (入れ子のどの深さでも・閉じていなくても) の中に引用符・\\・空白がある。深さを数える 1 回の走査。"""
-    stack = []                                    # 各要素 = [カンマがあるか, 引用・空白があるか]
-    for c in s:
-        if c == '{':
-            stack.append([False, False])
-        elif c == '}':
-            if stack:
-                comma, odd = stack.pop()
-                if comma and odd:
-                    return True
-        elif stack:
-            if c == ',':
-                stack[-1][0] = True
-            elif c in '"\'\\$()`<>;&|' or c.isspace():     # 単語ごとの展開が扱えない文字
-                for g in stack:
-                    g[1] = True
-    return any(comma and odd for comma, odd in stack)
-_WORD_SPLIT_RE = re.compile(r"(\s+|[;&|()`<>])")
+def _glob_words_to_rm(s):
+    """glob の語 (r[m] / r? / r* / /usr/bin/r?) で、最後の要素が fnmatch で "rm" に一致するものを rm に置き換える。
+
+    語ごとに調べる (長い 1 語に対する正規表現のバックトラックを避ける)。`*` だけ・`?` だけは対象にしない (cp * など)。"""
+    def one(m):
+        w = m.group(0)
+        if not any(c in w for c in '?*['):
+            return w
+        head, sep, base = w.rpartition('/')
+        if re.search(r"[rm]", base) and fnmatch.fnmatchcase('rm', base):
+            return head + sep + 'rm'
+        return w
+    return _SHELL_WORD_RE.sub(one, s)
 
 
-def _brace_expand_words(s, counter):
-    """単語ごとに展開する (区切りや空白・; & | ( ) ` < > はそのまま残す)。`{rm,-rf,/x}; true` の `; true` を複製しない。"""
-    out = []
-    for piece in _WORD_SPLIT_RE.split(s):
-        if '{' in piece:
-            if piece.count('{') > _BRACE_WORD_MAX_OPEN or len(piece) > _BRACE_WORD_MAX_LEN:
-                raise _TooManyExpansions()
-            piece = _brace_expand(piece, counter)
-        out.append(piece)
-    return ''.join(out)
+def _cheap(s, brace_to=' '):
+    """rm を見つけるためだけの安い正規化 (判定後の「許す形」の条件には使わない)。
 
-
-def _brace_expand(s, counter):
-    """bash の {a,b} 展開 (引用符は無視 = 展開しすぎる側)。結果の単語を空白でつないだ 1 つの文字列を返す。
-
-    `{rm,-rf,/x}` → `rm -rf /x`・`r{m,}` → `rm r`・`-{r,f}` → `-r -f`。カンマの無い {…} は展開しない。"""
-    i = 0
-    while True:
-        start = s.find('{', i)
-        if start < 0:
-            return s
-        depth = 0
-        commas = []
-        end = -1
-        for j in range(start, len(s)):
-            c = s[j]
-            if c == '{':
-                depth += 1
-            elif c == '}':
-                depth -= 1
-                if depth == 0:
-                    end = j
-                    break
-            elif c == ',' and depth == 1:
-                commas.append(j)
-        if end < 0 or not commas:
-            i = start + 1
-            continue
-        pre, post = s[:start], s[end + 1:]
-        cuts = [start] + commas + [end]
-        alts = [s[cuts[k] + 1:cuts[k + 1]] for k in range(len(cuts) - 1)]
-        out = []
-        for a in alts:
-            counter[0] += 1
-            counter[1] += len(pre) + len(a) + len(post)
-            if counter[0] > _BRACE_LIMIT or counter[1] > _BRACE_CHARS:
-                raise _TooManyExpansions()
-            out.append(_brace_expand(pre + a + post, counter))
-        return ' '.join(out)
+    $IFS を空白に・{X..Y} を X に・{ } , を空白に (brace_to='' なら消してつなげる: r{m,} -> rm)・glob の語を rm に。
+    ブレースを本当には展開しない。"""
+    s = _IFS_RE.sub(' ', s)
+    s = _SEQ_BRACE_RE.sub(r"\1", s)
+    s = _BRACE_CHARS_RE.sub(brace_to, s)
+    return _glob_words_to_rm(s)
 
 
 def _candidate_forms(cmd):
-    """探す形の一覧。素の文字列・$'…' をほどいた形・ブレース展開した形、それぞれ引用符と \\ を除いた形も。
-
-    ブレース展開が上限を超えたら _TooManyExpansions (呼び出し側が「見つかった」に倒す)。"""
+    """探す形の一覧。行継続を消した上で、素の形・$'…' をほどいた形、それぞれ引用符と \\ を除いた形と、その安い正規化。"""
+    cmd = _LINE_CONT_RE.sub('', cmd)
     bases = [cmd]
     ansi = _unwrap_ansi_c(cmd)
     if ansi != cmd:
         bases.append(ansi)
     seen = set()
-
-    def fresh(f):
-        if f in seen:
-            return False
-        seen.add(f)
-        return True
-
     for b in bases:
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
-            if fresh(v):
-                yield v
-            if '{' not in v:
-                continue
-            counter = [0, 0]                                     # この v の展開全部で 1 つ (上限を回数・文字数の合計で数える)
-            cheap = re.sub(r"[{},]", ' ', v)                     # 旧来の区切り置換 (安い。先に見る)
-            if fresh(cheap):
-                yield cheap
-            words = _brace_expand_words(v, counter)              # 単語ごとの展開 (区切りの後ろを複製しない)
-            if fresh(words):
-                yield words
-            if len(v) <= _BRACE_WORD_MAX_LEN * 4:
-                whole = _brace_expand(v, counter)                # 全体を 1 つとして展開 (空白を含む引用が {} の中にある形)
-                if fresh(whole):
-                    yield whole
-            elif _has_risky_brace_group(v):
-                raise _TooManyExpansions()                       # 長すぎて全体を展開できず、確かめられない形。止める側
+            for f in (v, _cheap(v), _cheap(v, '')):
+                if f not in seen:
+                    seen.add(f)
+                    yield f
 
 
 def looks_recursive_force(cmd):
-    """command のどこかに再帰 + 強制の rm があるか。_candidate_forms の各形を、正規表現と引用符を理解した分割の両方で探す。"""
-    try:
-        for form in _candidate_forms(cmd):
-            if _found_by_regex(form) or _found_by_tokens(form):
-                return True
-    except _TooManyExpansions:
-        return True          # 展開しきれない = 見つけられない。素通しにせず判定に入れる (judge_command が { で止める)
+    """command のどこかに再帰 + 強制の rm があるか。_candidate_forms の各形を、正規表現と引用符を理解した分割の両方で探す。
+
+    rm が見えなければ False (何もしない)。上限で「見つかった」に倒す経路は持たない。"""
+    for form in _candidate_forms(cmd):
+        if _found_by_regex(form) or _found_by_tokens(form):
+            return True
     return False
 
 

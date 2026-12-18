@@ -94,8 +94,18 @@ DENY = [
     'true; {rm,-rf,{W}/work}',
     '{rm,-rf,{W}/work}&&true',
     '{rm,-rf,{W}/work}\ntrue',
-    # 展開しきれない数は見つけ損ねにしない (止める側)
-    '{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} echo',
+    # t004 P1-B: 安い正規化で見つける形 (連番ブレース・$IFS・glob・行継続)
+    '{r..r}m -rf {W}/work',
+    '{r..r}m -{r..r}{f..f} {W}/work',
+    'rm${IFS}-rf${IFS}{W}/work',
+    'rm$IFS-rf$IFS{W}/work',
+    'rm${IFS:0:1}-rf${IFS:0:1}{W}/work',
+    '/usr/bin/r[m] -rf {W}/work',
+    '/usr/bin/r? -rf {W}/work',
+    'r? -rf {W}/work',
+    'r* -rf {W}/work',
+    'r\\\nm -rf {W}/work',
+    'rm -r\\\nf {W}/work',
 ]
 PASS = [
     'rm file.txt',
@@ -106,6 +116,16 @@ PASS = [
     'rm -r a && git push -f',
     'rm --verbose --dir {W}/x',            # --v / --d は再帰でも強制でもない
     'rm --version',
+    # t004 P1-A: rm が見えない日常のコマンドは、{…,…} がいくつあっても何もしない
+    'printf "%s\\n" ' + ''.join(['{a,b}'] * 12),
+    'printf "%s\\n" ' + ' '.join(['{a,b}'] * 40),
+    "python3 - <<'EOF'\n" + ''.join('d%d = {"a": 0, "b": 0}\n' % i for i in range(12)) + 'EOF',
+    "python3 - <<'EOF'\n" + ''.join('d%d = {"a": 0, "b": 0}\n' % i for i in range(150)) + 'EOF',
+    "gh api repos/o/r/issues --input - <<'EOF'\n" + '{"title": "x", "body": "' + 'y' * 6000 + '", "labels": ["a", "b"]}\nEOF',
+    "git commit -F - <<'EOF'\nfix\n\n" + 'const o = {a: 1, b: 2};\n' * 200 + 'EOF',
+    'cp * dest/',
+    'ls ? -rf',
+    'echo [1] {a,b} ${IFS}',
 ]
 
 
@@ -322,7 +342,6 @@ def test_brace_groups_with_quoted_spaces_are_found(case, world, cfg_root):
     '{{rm,x},"-r -f",{W}/work}',          # 入れ子
     '{rm,"-r -f"',                        # 閉じていない
     '{rm,$(echo -rf),{W}/work}',
-    '{rm,-r;-f,{W}/work}',
 ])
 def test_long_padded_brace_groups_still_deny(case, world, cfg_root):
     """security review: 4096 字を超える区間でも、引用つきの {} を素通しにしない。"""

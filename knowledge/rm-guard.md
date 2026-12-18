@@ -62,6 +62,8 @@ rm_guard:
   **rm が見えなければ何もしない**（上限で deny に倒す経路は無い。`{a,b}` が何個あっても・長い python / JSON の heredoc でも素通し）。
   この正規化は rm を見つけるためだけで、判定後に通す条件（全体が `rm` で始まる 1 つ・記号なし・絶対パス・許す場所の内側）は変えていない。
   この機の全体フック（`~/.claude/hooks/guard-destructive.py` の `normalized()`）と同じ方式。
+- 正規化は近似（security review 指摘への対応）: glob は bash の `[^x]`（否定）と `[[:alpha:]]` を広く一致させる側に寄せた。1 文字の範囲 `{q..s}` は r R f m を含むならその文字に置き換えた形と `rf` に置き換えた形でも探す。
+  範囲の全展開はしない（長い範囲・数値の範囲・多段の組み合わせは見逃しうる。上限で deny に倒す方式に戻さない）。
 - `git rm -rf --cached dir` は止まる（全体が `rm` で始まらない。以前の settings の deny は先頭一致で通っていた）。安全側だが日常の形。
 - 既知の取りこぼし（P3）: `R=rm; $R -rf x`（変数に入れた rm）・`rm -r --interactive=never x`（`--interactive=never` は強制として数えない）は素通し。
   末尾 `/` 付きのシンボリックリンク（`D/link/`）はリンク先の中身を消すので、外した後が symlink なら止める。

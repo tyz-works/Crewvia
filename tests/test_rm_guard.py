@@ -106,6 +106,12 @@ DENY = [
     'r* -rf {W}/work',
     'r\\\nm -rf {W}/work',
     'rm -r\\\nf {W}/work',
+    # セキュリティレビュー: bash の [^x] は否定・POSIX クラス・文字の範囲
+    '/usr/bin/r[^x] -rf {W}/work',
+    '/usr/bin/r[[:alpha:]] -rf {W}/work',
+    '{q..s}m -rf {W}/work',
+    'rm -{a..z} {W}/work',
+    'rm -{a..z}{a..z} {W}/work',
 ]
 PASS = [
     'rm file.txt',

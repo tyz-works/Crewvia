@@ -170,10 +170,34 @@ def _glob_words_to_rm(s):
         if not any(c in w for c in '?*['):
             return w
         head, sep, base = w.rpartition('/')
+        # bash の [^x] は否定 (fnmatch は ! だけ)。[:alpha:] 等のクラスは m として扱う (広く一致させる = 止める側)。
+        base = re.sub(r"\[:[a-z]+:\]", 'm', base)
+        base = re.sub(r"\[\^", '[!', base)
         if re.search(r"[rm]", base) and fnmatch.fnmatchcase('rm', base):
             return head + sep + 'rm'
         return w
     return _SHELL_WORD_RE.sub(one, s)
+
+
+_LETTER_SEQ_RE = re.compile(r"\{([A-Za-z])\.\.([A-Za-z])\}")
+
+
+def _seq_forms(s):
+    """{q..s} のような 1 文字の範囲を、rm の語・フラグの文字 (r R f m) を含むならその文字に置き換えた形 (と rf に置き換えた形)。
+
+    bash は範囲の全部を展開するが、ここでは rm を見つけるための近似 (範囲が長い・多段の組み合わせは見逃しうる。knowledge/rm-guard.md)。"""
+    if '..' not in s:
+        return
+    for c in 'rRfm':
+        def one(m, c=c):
+            lo, hi = sorted((m.group(1), m.group(2)))
+            return c if lo <= c <= hi else m.group(1)
+        f = _LETTER_SEQ_RE.sub(one, s)
+        if f != s:
+            yield f
+    f = _LETTER_SEQ_RE.sub('rf', s)
+    if f != s:
+        yield f
 
 
 def _cheap(s, brace_to=' '):
@@ -197,7 +221,9 @@ def _candidate_forms(cmd):
     seen = set()
     for b in bases:
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
-            for f in (v, _cheap(v), _cheap(v, '')):
+            forms = [v, _cheap(v), _cheap(v, '')]
+            forms += [_cheap(x, y) for x in _seq_forms(v) for y in (' ', '')]
+            for f in forms:
                 if f not in seen:
                     seen.add(f)
                     yield f

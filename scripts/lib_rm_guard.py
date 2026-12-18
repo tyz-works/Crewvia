@@ -32,7 +32,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import lib_config as _config  # noqa: E402
 
 #: 判定の対象になる rm の単語 (コマンドの頭になりうる位置: 行頭・空白・区切り・引用符・パス区切り・バックスラッシュの直後)。
-_RM_WORD = re.compile(r"(?:^|[\s;&|(`{,/\\\"'])rm(?=[\s\"')`,}]|$)")
+_RM_WORD = re.compile(r"(?:^|[\s;&|(`{,/\\\"'])rm(?=[\s;\"')`,}]|$)")
+#: rm の直後の `)` / バッククォート (空白・; を挟んでもよい)。その後ろが rm の引数として続く ($(which rm) -rf x)。
+_AFTER_RM_CLOSE = re.compile(r"[\s;]*[)`]+")
 #: 通すコマンドに含めてはいけない文字 (結合・置換・展開・リダイレクト・glob・エスケープ・改行)。
 _FORBIDDEN = frozenset(";&|$`()<>*?[]{}~\\\n\r!")
 _SEPARATOR_RE = re.compile(r"[;&|)`\n]")
@@ -84,7 +86,9 @@ def _found_by_regex(cmd):
     for m in _RM_WORD.finditer(cmd):
         rest = cmd[m.end():]
         # $(which rm) -rf x / `which rm` -rf x: rm の直後の ) や ` を読み飛ばして、その後ろの引数を見る。
-        rest = rest.lstrip(')`') if rest[:1] in (')', '`') else rest
+        close = _AFTER_RM_CLOSE.match(rest)           # `rm )` `rm;)` のように空白や ; を挟む形も
+        if close:
+            rest = rest[close.end():]
         seg = _SEPARATOR_RE.split(rest, maxsplit=1)[0]
         r, f = _rm_flags(_split_loose(seg))
         if r and f:
@@ -147,18 +151,66 @@ def _unwrap_ansi_c(cmd):
     return _ANSI_C_RE.sub(lambda m: _decode_ansi_c(m.group(1)), cmd)
 
 
+class _TooManyExpansions(Exception):
+    pass
+
+
+#: ブレース展開の結果の上限。超えたら展開しきれないので「見つかった」側に倒す (judge_command が { を理由に止める)。
+_BRACE_LIMIT = 1024
+
+
+def _brace_expand(s, counter):
+    """bash の {a,b} 展開 (引用符は無視 = 展開しすぎる側)。結果の単語を空白でつないだ 1 つの文字列を返す。
+
+    `{rm,-rf,/x}` → `rm -rf /x`・`r{m,}` → `rm r`・`-{r,f}` → `-r -f`。カンマの無い {…} は展開しない。"""
+    i = 0
+    while True:
+        start = s.find('{', i)
+        if start < 0:
+            return s
+        depth = 0
+        commas = []
+        end = -1
+        for j in range(start, len(s)):
+            c = s[j]
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+            elif c == ',' and depth == 1:
+                commas.append(j)
+        if end < 0 or not commas:
+            i = start + 1
+            continue
+        pre, post = s[:start], s[end + 1:]
+        cuts = [start] + commas + [end]
+        alts = [s[cuts[k] + 1:cuts[k + 1]] for k in range(len(cuts) - 1)]
+        out = []
+        for a in alts:
+            counter[0] += 1
+            if counter[0] > _BRACE_LIMIT:
+                raise _TooManyExpansions()
+            out.append(_brace_expand(pre + a + post, counter))
+        return ' '.join(out)
+
+
 def _candidate_forms(cmd):
-    """探す形の一覧。素の文字列・$'…' をほどいた形・{a,b} の区切りを空白にした形、それぞれ引用符と \\ を除いた形も。"""
+    """探す形の一覧。素の文字列・$'…' をほどいた形・ブレース展開した形、それぞれ引用符と \\ を除いた形も。
+
+    ブレース展開が上限を超えたら _TooManyExpansions (呼び出し側が「見つかった」に倒す)。"""
     bases = [cmd]
     ansi = _unwrap_ansi_c(cmd)
     if ansi != cmd:
         bases.append(ansi)
     forms = []
     for b in bases:
-        forms.append(b)
-        forms.append(re.sub(r"[\"'\\]", '', b))                  # r""m / \rm / -r""f のような分割
-        forms.append(re.sub(r"[{},]", ' ', b))                   # {rm,-rf,/x} のブレース展開
-        forms.append(re.sub(r"[{},]", ' ', re.sub(r"[\"'\\]", '', b)))
+        for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
+            forms.append(v)
+            if '{' in v:
+                forms.append(_brace_expand(v, [0]))
     seen = set()
     for f in forms:
         if f not in seen:
@@ -168,9 +220,12 @@ def _candidate_forms(cmd):
 
 def looks_recursive_force(cmd):
     """command のどこかに再帰 + 強制の rm があるか。_candidate_forms の各形を、正規表現と引用符を理解した分割の両方で探す。"""
-    for form in _candidate_forms(cmd):
-        if _found_by_regex(form) or _found_by_tokens(form):
-            return True
+    try:
+        for form in _candidate_forms(cmd):
+            if _found_by_regex(form) or _found_by_tokens(form):
+                return True
+    except _TooManyExpansions:
+        return True          # 展開しきれない = 見つけられない。素通しにせず判定に入れる (judge_command が { で止める)
     return False
 
 

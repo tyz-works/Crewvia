@@ -67,8 +67,8 @@ DENY = [
     'rm --recursive --f {W}/work',
     'rm --rec -f {W}/work',
     # P1-2: ブレース展開で組み立てた rm
-    '{{rm,-rf,{W}/work}}',
-    '{{rm,-r,-f,{W}/work}}',
+    '{rm,-rf,{W}/work}',
+    '{rm,-r,-f,{W}/work}',
     # P1-3: ANSI-C 引用 ($'\xHH' / $'\NNN') で書いた rm
     "$'\\x72m' -rf {W}/work",
     "$'\\162m' -rf {W}/work",
@@ -80,6 +80,17 @@ DENY = [
     # P3: rm の直後が ) や ` の形
     '$(which rm) -rf {W}/work',
     '`which rm` -rf {W}/work',
+    '$(which rm ) -rf {W}/work',
+    '$(which rm;) -rf {W}/work',
+    # 本物のブレース展開 (文字置換では見えない形)
+    'r{m,} -rf {W}/work',
+    '{r,}m -rf {W}/work',
+    'rm -{r,f} {W}/work',
+    '{rm,} -rf {W}/work',
+    'rm {-rf,-v} {W}/work',
+    '{{r,},}m -rf {W}/work',
+    # 展開しきれない数は見つけ損ねにしない (止める側)
+    '{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} echo',
 ]
 PASS = [
     'rm file.txt',

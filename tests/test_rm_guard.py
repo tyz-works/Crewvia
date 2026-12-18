@@ -89,6 +89,11 @@ DENY = [
     '{rm,} -rf {W}/work',
     'rm {-rf,-v} {W}/work',
     '{{r,},}m -rf {W}/work',
+    # 展開の外に別のコマンドが続く形 (展開が後ろを複製して見失わない)
+    '{rm,-rf,{W}/work}; true',
+    'true; {rm,-rf,{W}/work}',
+    '{rm,-rf,{W}/work}&&true',
+    '{rm,-rf,{W}/work}\ntrue',
     # 展開しきれない数は見つけ損ねにしない (止める側)
     '{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} echo',
 ]
@@ -285,3 +290,22 @@ def test_settings_no_longer_has_blanket_deny():
     deny = s['permissions']['deny']
     assert not any(x.startswith('Bash(rm') for x in deny)
     assert 'Bash(git push --force:*)' in deny
+
+
+def test_brace_heavy_input_is_bounded_in_time(world, cfg_root):
+    """security review: ブレースだらけの入力でも処理量が上限で切れる (hook の timeout まで走らない)。"""
+    import time
+    nasty = [
+        ' '.join(['{a,b}' * 12] * 50),                      # 展開 4096 通り × 50 単語
+        '{' * 5000 + ',' * 5000,                            # 閉じない {
+        '{a,' * 2000 + '}' * 2000,                          # 深い入れ子
+        'x' * 100000 + '{a,b}',
+    ]
+    for cmd in nasty:
+        t = time.monotonic()
+        rg.judge_command(cmd, cfg_root)
+        assert time.monotonic() - t < 5, cmd[:40]
+
+
+def test_json_braces_in_an_ordinary_command_are_not_a_target(world, cfg_root):
+    assert _judge('echo \'{"a":1,"b":[1,2]}\' > /tmp/x', cfg_root) is None

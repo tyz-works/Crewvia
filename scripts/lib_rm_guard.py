@@ -157,6 +157,24 @@ class _TooManyExpansions(Exception):
 
 #: ブレース展開の結果の上限。超えたら展開しきれないので「見つかった」側に倒す (judge_command が { を理由に止める)。
 _BRACE_LIMIT = 1024
+#: 展開で作る文字列の長さの合計の上限 (処理量の上限。超えたら同じく止める側)。
+_BRACE_CHARS = 200_000
+#: 1 つの単語の中の { の数・長さの上限 (これを超える単語は展開せず止める側)。
+_BRACE_WORD_MAX_OPEN = 16
+_BRACE_WORD_MAX_LEN = 1024
+_WORD_SPLIT_RE = re.compile(r"(\s+|[;&|()`<>])")
+
+
+def _brace_expand_words(s, counter):
+    """単語ごとに展開する (区切りや空白・; & | ( ) ` < > はそのまま残す)。`{rm,-rf,/x}; true` の `; true` を複製しない。"""
+    out = []
+    for piece in _WORD_SPLIT_RE.split(s):
+        if '{' in piece:
+            if piece.count('{') > _BRACE_WORD_MAX_OPEN or len(piece) > _BRACE_WORD_MAX_LEN:
+                raise _TooManyExpansions()
+            piece = _brace_expand(piece, counter)
+        out.append(piece)
+    return ''.join(out)
 
 
 def _brace_expand(s, counter):
@@ -191,7 +209,8 @@ def _brace_expand(s, counter):
         out = []
         for a in alts:
             counter[0] += 1
-            if counter[0] > _BRACE_LIMIT:
+            counter[1] += len(pre) + len(a) + len(post)
+            if counter[0] > _BRACE_LIMIT or counter[1] > _BRACE_CHARS:
                 raise _TooManyExpansions()
             out.append(_brace_expand(pre + a + post, counter))
         return ' '.join(out)
@@ -210,7 +229,8 @@ def _candidate_forms(cmd):
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
             forms.append(v)
             if '{' in v:
-                forms.append(_brace_expand(v, [0]))
+                forms.append(_brace_expand_words(v, [0, 0]))
+                forms.append(re.sub(r"[{},]", ' ', v))           # 展開で拾えない形の保険 (旧来の区切り置換)
     seen = set()
     for f in forms:
         if f not in seen:

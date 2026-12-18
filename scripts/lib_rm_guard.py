@@ -177,7 +177,7 @@ def _has_risky_brace_group(s):
         elif stack:
             if c == ',':
                 stack[-1][0] = True
-            elif c in '"\'\\' or c.isspace():
+            elif c in '"\'\\$()`<>;&|' or c.isspace():     # 単語ごとの展開が扱えない文字
                 for g in stack:
                     g[1] = True
     return any(comma and odd for comma, odd in stack)

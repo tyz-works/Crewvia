@@ -321,6 +321,8 @@ def test_brace_groups_with_quoted_spaces_are_found(case, world, cfg_root):
     "{rm,'-r -f',{W}/work}",
     '{{rm,x},"-r -f",{W}/work}',          # 入れ子
     '{rm,"-r -f"',                        # 閉じていない
+    '{rm,$(echo -rf),{W}/work}',
+    '{rm,-r;-f,{W}/work}',
 ])
 def test_long_padded_brace_groups_still_deny(case, world, cfg_root):
     """security review: 4096 字を超える区間でも、引用つきの {} を素通しにしない。"""

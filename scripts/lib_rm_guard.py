@@ -32,7 +32,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import lib_config as _config  # noqa: E402
 
 #: 判定の対象になる rm の単語 (コマンドの頭になりうる位置: 行頭・空白・区切り・引用符・パス区切り・バックスラッシュの直後)。
-_RM_WORD = re.compile(r"(?:^|[\s;&|(`{/\\\"'])rm(?=[\s\"']|$)")
+_RM_WORD = re.compile(r"(?:^|[\s;&|(`{,/\\\"'])rm(?=[\s\"')`,}]|$)")
 #: 通すコマンドに含めてはいけない文字 (結合・置換・展開・リダイレクト・glob・エスケープ・改行)。
 _FORBIDDEN = frozenset(";&|$`()<>*?[]{}~\\\n\r!")
 _SEPARATOR_RE = re.compile(r"[;&|)`\n]")
@@ -56,10 +56,14 @@ def _rm_flags(tokens):
     for t in tokens:
         if t == '--':
             break
-        if t == '--recursive':
-            recursive = True
-        elif t == '--force':
-            force = True
+        if t.startswith('--') and len(t) > 2:
+            # GNU rm は getopt_long なので一意な省略形を受け付ける (--rec / --for / --r / --f)。
+            # r で始まる長オプションは recursive だけ、f で始まるのは force だけ。
+            name = t[2:].split('=', 1)[0]
+            if name and 'recursive'.startswith(name):
+                recursive = True
+            if name and 'force'.startswith(name):
+                force = True
         elif t.startswith('-') and not t.startswith('--'):
             if 'r' in t or 'R' in t:
                 recursive = True
@@ -78,7 +82,10 @@ def _split_loose(seg):
 def _found_by_regex(cmd):
     """rm の単語から次の区切りまでを切り出して判定 (引用符の中の rm・bash -c "…" も拾う)。"""
     for m in _RM_WORD.finditer(cmd):
-        seg = _SEPARATOR_RE.split(cmd[m.end():], maxsplit=1)[0]
+        rest = cmd[m.end():]
+        # $(which rm) -rf x / `which rm` -rf x: rm の直後の ) や ` を読み飛ばして、その後ろの引数を見る。
+        rest = rest.lstrip(')`') if rest[:1] in (')', '`') else rest
+        seg = _SEPARATOR_RE.split(rest, maxsplit=1)[0]
         r, f = _rm_flags(_split_loose(seg))
         if r and f:
             return True
@@ -110,13 +117,60 @@ def _found_by_tokens(cmd):
     return False
 
 
+_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+_ANSI_SIMPLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n': '\n', 'r': '\r',
+                't': '\t', 'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+_ANSI_ESC_RE = re.compile(r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|(.))", re.S)
+
+
+def _decode_ansi_c(body):
+    """$'…' の中身を bash と同じ規則でほどく (\\xHH・\\NNN・\\uHHHH・\\n など)。"""
+    def one(m):
+        x, u, bu, octal, other = m.groups()
+        try:
+            if x is not None:
+                return chr(int(x, 16))
+            if u is not None:
+                return chr(int(u, 16))
+            if bu is not None:
+                return chr(int(bu, 16))
+            if octal is not None:
+                return chr(int(octal, 8) & 0xFF)
+        except (ValueError, OverflowError):
+            return ''
+        return _ANSI_SIMPLE.get(other, '\\' + other)
+    return _ANSI_ESC_RE.sub(one, body)
+
+
+def _unwrap_ansi_c(cmd):
+    """$'…' を中身 (ほどいた文字列) に置き換えた形。無ければ cmd のまま。"""
+    return _ANSI_C_RE.sub(lambda m: _decode_ansi_c(m.group(1)), cmd)
+
+
+def _candidate_forms(cmd):
+    """探す形の一覧。素の文字列・$'…' をほどいた形・{a,b} の区切りを空白にした形、それぞれ引用符と \\ を除いた形も。"""
+    bases = [cmd]
+    ansi = _unwrap_ansi_c(cmd)
+    if ansi != cmd:
+        bases.append(ansi)
+    forms = []
+    for b in bases:
+        forms.append(b)
+        forms.append(re.sub(r"[\"'\\]", '', b))                  # r""m / \rm / -r""f のような分割
+        forms.append(re.sub(r"[{},]", ' ', b))                   # {rm,-rf,/x} のブレース展開
+        forms.append(re.sub(r"[{},]", ' ', re.sub(r"[\"'\\]", '', b)))
+    seen = set()
+    for f in forms:
+        if f not in seen:
+            seen.add(f)
+            yield f
+
+
 def looks_recursive_force(cmd):
-    """command のどこかに再帰 + 強制の rm があるか。素の文字列・引用符の解釈・引用符と \\ を除いた形の 3 通りで探す。"""
-    if _found_by_regex(cmd) or _found_by_tokens(cmd):
-        return True
-    squashed = re.sub(r"[\"'\\]", '', cmd)       # r""m / \rm / -r""f のような分割
-    if squashed != cmd and (_found_by_regex(squashed) or _found_by_tokens(squashed)):
-        return True
+    """command のどこかに再帰 + 強制の rm があるか。_candidate_forms の各形を、正規表現と引用符を理解した分割の両方で探す。"""
+    for form in _candidate_forms(cmd):
+        if _found_by_regex(form) or _found_by_tokens(form):
+            return True
     return False
 
 
@@ -217,10 +271,14 @@ def judge_command(cmd, repo_root=None):
     if not dirs and not seqs:
         return Verdict('rm -r -f は止めています (config の rm_guard に消してよい場所が無い)')
     for p in paths:
+        trailing_slash = len(p) > 1 and p.endswith('/')
         if len(p) > 1:
             p = p.rstrip('/') or '/'
         if not p.startswith('/'):
             return Verdict(f'絶対パスで書く: {p}')
+        if trailing_slash and os.path.islink(p):
+            # 末尾 / 付きのリンクは rm がリンク先に降りて中身を消す (リンク自体ではない)。
+            return Verdict(f'末尾 / 付きのシンボリックリンクはリンク先の中身を消す: {p}')
         reason = _inside(p, dirs, seqs)
         if reason is not None:
             return Verdict(reason)
@@ -232,7 +290,7 @@ def deny_json(reason):
         'hookEventName': 'PreToolUse',
         'permissionDecision': 'deny',
         'permissionDecisionReason': '[rm-guard] 止めました: ' + reason,
-    }}, ensure_ascii=False)
+    }}, ensure_ascii=False, separators=(',', ':'))   # hook が空白なしの接頭辞で前方一致を見る
 
 
 def main(argv=None):

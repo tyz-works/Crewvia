@@ -60,6 +60,26 @@ DENY = [
     'rm -rf {D}/x\nrm -rf /home',
     'command rm -rf {W}/work',
     'rm -rf',
+    # t002 review P1-1: 長オプションの一意な省略形 (GNU rm は getopt_long)
+    'rm --rec --for {W}/work',
+    'rm --recur --forc {W}/work',
+    'rm --r --f {W}/work',
+    'rm --recursive --f {W}/work',
+    'rm --rec -f {W}/work',
+    # P1-2: ブレース展開で組み立てた rm
+    '{{rm,-rf,{W}/work}}',
+    '{{rm,-r,-f,{W}/work}}',
+    # P1-3: ANSI-C 引用 ($'\xHH' / $'\NNN') で書いた rm
+    "$'\\x72m' -rf {W}/work",
+    "$'\\162m' -rf {W}/work",
+    "$'\\x72\\x6d' -rf {W}/work",
+    # P1-4: 末尾 / 付きのリンクは rm がリンク先に降りて中身を消す
+    'rm -rf {D}/link/',
+    'rm -rf {D}/link//',
+    'rm -rf {D}/sub/up/',
+    # P3: rm の直後が ) や ` の形
+    '$(which rm) -rf {W}/work',
+    '`which rm` -rf {W}/work',
 ]
 PASS = [
     'rm file.txt',
@@ -68,6 +88,8 @@ PASS = [
     'git status',
     'echo farm -rf',
     'rm -r a && git push -f',
+    'rm --verbose --dir {W}/x',            # --v / --d は再帰でも強制でもない
+    'rm --version',
 ]
 
 
@@ -81,6 +103,8 @@ def world(tmp_path):
         d.mkdir(parents=True)
     (D / 'link').symlink_to(W / 'work')
     (D / 'link2').symlink_to(W / 'work')
+    (D / 'sub').mkdir()
+    (D / 'sub' / 'up').symlink_to(D)         # D の親ではなく D 自体 (D/sub/up/ を消すと D の中身が消える)
     return {'D': str(D), 'R': str(R), 'W': str(W), 'root': root}
 
 
@@ -203,6 +227,20 @@ def test_hook_denies_outside_place_for_every_role(agent, world, hook_repo):
     p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf %s/work' % world['W']}}, hook_repo, agent)
     d = _decision(p)
     assert d and d['permissionDecision'] == 'deny' and '[rm-guard]' in d['permissionDecisionReason'], (p.stdout, p.stderr)
+
+
+def test_hook_passes_the_real_reason_not_the_fail_closed_fallback(world, hook_repo):
+    """t002 review P2: lib の JSON が hook の前方一致 (空白なし) に合わず、毎回 fallback の理由に置き換わっていた。"""
+    p = _run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'rm -rf %s/work' % world['W']}}, hook_repo, 'Hana')
+    d = _decision(p)
+    assert d and d['permissionDecision'] == 'deny'
+    assert '消してよい場所' in d['permissionDecisionReason'], d
+    assert 'fail-closed' not in d['permissionDecisionReason'], d
+
+
+def test_deny_json_has_no_spaces_after_separators():
+    out = rg.deny_json('x')
+    assert out.startswith('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",')
 
 
 def test_hook_allows_inside_place_for_director(world, hook_repo):

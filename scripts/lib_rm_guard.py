@@ -163,7 +163,24 @@ _BRACE_CHARS = 200_000
 _BRACE_WORD_MAX_OPEN = 16
 _BRACE_WORD_MAX_LEN = 1024
 #: カンマを持つ {…} の中に引用符・バックスラッシュ・空白がある (単語ごとの展開では確かめられない形)。
-_QUOTED_OR_SPACED_BRACE_RE = re.compile(r"\{[^{}]*,[^{}]*[\s\"'\\][^{}]*\}|\{[^{}]*[\s\"'\\][^{}]*,[^{}]*\}")
+def _has_risky_brace_group(s):
+    """カンマを持つ {…} (入れ子のどの深さでも・閉じていなくても) の中に引用符・\\・空白がある。深さを数える 1 回の走査。"""
+    stack = []                                    # 各要素 = [カンマがあるか, 引用・空白があるか]
+    for c in s:
+        if c == '{':
+            stack.append([False, False])
+        elif c == '}':
+            if stack:
+                comma, odd = stack.pop()
+                if comma and odd:
+                    return True
+        elif stack:
+            if c == ',':
+                stack[-1][0] = True
+            elif c in '"\'\\' or c.isspace():
+                for g in stack:
+                    g[1] = True
+    return any(comma and odd for comma, odd in stack)
 _WORD_SPLIT_RE = re.compile(r"(\s+|[;&|()`<>])")
 
 
@@ -226,27 +243,33 @@ def _candidate_forms(cmd):
     ansi = _unwrap_ansi_c(cmd)
     if ansi != cmd:
         bases.append(ansi)
-    forms = []
+    seen = set()
+
+    def fresh(f):
+        if f in seen:
+            return False
+        seen.add(f)
+        return True
+
     for b in bases:
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
-            forms.append(v)
-            if '{' in v:
-                forms.append(_brace_expand_words(v, [0, 0]))
-                # 空白を含む引用が {} の中にある形: 区切り (; & | 改行) ごとの区間を 1 つの単語として展開する (上限つき)。
-                for seg in re.split(r"[;&|\n]", v):
-                    if '{' not in seg:
-                        continue
-                    if len(seg) <= _BRACE_WORD_MAX_LEN * 4:
-                        forms.append(_brace_expand(seg, [0, 0]))
-                    elif _QUOTED_OR_SPACED_BRACE_RE.search(seg):
-                        raise _TooManyExpansions()              # 長い区間で {} の中に引用・空白がある = 展開で確かめられない。止める側
-                    # 普通の長い区間 (JSON など) は展開を省く (止めない)
-                forms.append(re.sub(r"[{},]", ' ', v))           # 展開で拾えない形の保険 (旧来の区切り置換)
-    seen = set()
-    for f in forms:
-        if f not in seen:
-            seen.add(f)
-            yield f
+            if fresh(v):
+                yield v
+            if '{' not in v:
+                continue
+            counter = [0, 0]                                     # この v の展開全部で 1 つ (上限を回数・文字数の合計で数える)
+            cheap = re.sub(r"[{},]", ' ', v)                     # 旧来の区切り置換 (安い。先に見る)
+            if fresh(cheap):
+                yield cheap
+            words = _brace_expand_words(v, counter)              # 単語ごとの展開 (区切りの後ろを複製しない)
+            if fresh(words):
+                yield words
+            if len(v) <= _BRACE_WORD_MAX_LEN * 4:
+                whole = _brace_expand(v, counter)                # 全体を 1 つとして展開 (空白を含む引用が {} の中にある形)
+                if fresh(whole):
+                    yield whole
+            elif _has_risky_brace_group(v):
+                raise _TooManyExpansions()                       # 長すぎて全体を展開できず、確かめられない形。止める側
 
 
 def looks_recursive_force(cmd):

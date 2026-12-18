@@ -387,6 +387,22 @@ def test_comma_brace_whose_first_alternative_is_not_rm_is_pinned_as_not_a_target
     assert _judge(_fill(case, world), cfg_root) is None
 
 
+@pytest.mark.parametrize('case', [
+    '{r,x}m -r{e..g} {W}/work',
+    'r{m,x} -{q..s}f {W}/work',
+    '{r,s}{m,n} -r{e..g} {W}/work',
+    'echo a; {r,q}{m,} -{q..s}f {W}/work',
+])
+def test_comma_brace_command_word_with_sequence_flags_is_denied(case, world, cfg_root):
+    """t008 P1: 1 つめの選択肢の形にも連番のブレースを当てる。"""
+    assert _judge(_fill(case, world), cfg_root) == 'DENY', case
+
+
+@pytest.mark.parametrize('case', ['echo {1..20} {a..z}', 'for i in {1..5}; do echo $i; done'])
+def test_daily_sequence_braces_still_pass(case, world, cfg_root):
+    assert _judge(_fill(case, world), cfg_root) is None, case
+
+
 def test_python_dict_heredoc_and_printf_braces_pass(world, cfg_root):
     d = ', '.join('"k%d": {"a": %d, "b": [1, 2]}' % (i, i) for i in range(12))
     assert _judge("python3 - <<'EOF'\nx = {%s}\nprint(x)\nEOF" % d, cfg_root) is None

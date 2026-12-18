@@ -248,7 +248,7 @@ def _candidate_forms(cmd):
         for v in (b, re.sub(r"[\"'\\]", '', b)):                 # r""m / \rm / -r""f のような分割
             fa = _first_alt_rm_words(v)
             forms = [v, _cheap(v), _cheap(v, ''), _cheap(fa), _cheap(fa, '')]
-            forms += [_cheap(x, y) for x in _seq_forms(v) for y in (' ', '')]
+            forms += [_cheap(x, y) for z in (v, fa) for x in _seq_forms(z) for y in (' ', '')]
             for f in forms:
                 if f not in seen:
                     seen.add(f)
